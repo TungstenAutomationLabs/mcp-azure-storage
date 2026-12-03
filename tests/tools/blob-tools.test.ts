@@ -1249,6 +1249,135 @@ describe("blob-tools", () => {
         expect(data.url).toContain("blob.core.windows.net");
       });
     });
+
+    // ── v1.5 contentDisposition parameter ─────────────────────────────
+    describe("contentDisposition", () => {
+      it("passes contentDisposition to generateBlobSASQueryParameters when set to 'attachment'", async () => {
+        const app = createBlobTestApp();
+        const res = await mcpPost(
+          app,
+          toolCallRequest("blob-get-sas-url", {
+            containerName: "test",
+            blobName: "reports/Resume.pdf",
+            permissions: "r",
+            contentDisposition: "attachment",
+          })
+        ).expect(200);
+
+        const data = extractToolJson(res);
+        expect(data.url).toContain("test/reports/Resume.pdf");
+        expect(data.sasToken).toBeDefined();
+
+        // Verify the SDK was called with a contentDisposition value
+        expect(generateBlobSASQueryParameters).toHaveBeenCalledWith(
+          expect.objectContaining({
+            contentDisposition: expect.stringContaining("attachment"),
+          }),
+          expect.anything()
+        );
+      });
+
+      it("includes RFC 6266 filename in contentDisposition when set to 'attachment'", async () => {
+        const app = createBlobTestApp();
+        await mcpPost(
+          app,
+          toolCallRequest("blob-get-sas-url", {
+            containerName: "test",
+            blobName: "docs/report.pdf",
+            permissions: "r",
+            contentDisposition: "attachment",
+          })
+        ).expect(200);
+
+        expect(generateBlobSASQueryParameters).toHaveBeenCalledWith(
+          expect.objectContaining({
+            contentDisposition: expect.stringContaining("report.pdf"),
+          }),
+          expect.anything()
+        );
+      });
+
+      it("passes 'inline' contentDisposition when set to 'inline'", async () => {
+        const app = createBlobTestApp();
+        await mcpPost(
+          app,
+          toolCallRequest("blob-get-sas-url", {
+            containerName: "test",
+            blobName: "image.png",
+            permissions: "r",
+            contentDisposition: "inline",
+          })
+        ).expect(200);
+
+        expect(generateBlobSASQueryParameters).toHaveBeenCalledWith(
+          expect.objectContaining({
+            contentDisposition: "inline",
+          }),
+          expect.anything()
+        );
+      });
+
+      it("does not include contentDisposition when parameter is omitted", async () => {
+        const app = createBlobTestApp();
+        await mcpPost(
+          app,
+          toolCallRequest("blob-get-sas-url", {
+            containerName: "test",
+            blobName: "file.txt",
+            permissions: "r",
+          })
+        ).expect(200);
+
+        const call = (generateBlobSASQueryParameters as any).mock.calls[0][0];
+        expect(call.contentDisposition).toBeUndefined();
+      });
+    });
+  });
+
+  describe("blob-read contentDisposition", () => {
+    it("includes contentDisposition in SAS URL when returnUrl=true and contentDisposition='attachment'", async () => {
+      const app = createBlobTestApp();
+      const res = await mcpPost(
+        app,
+        toolCallRequest("blob-read", {
+          containerName: "test",
+          blobName: "docs/manual.pdf",
+          returnUrl: true,
+          contentDisposition: "attachment",
+        })
+      ).expect(200);
+
+      const data = extractToolJson(res);
+      expect(data.url).toContain("test/docs/manual.pdf");
+
+      expect(generateBlobSASQueryParameters).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contentDisposition: expect.stringContaining("attachment"),
+        }),
+        expect.anything()
+      );
+      expect(generateBlobSASQueryParameters).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contentDisposition: expect.stringContaining("manual.pdf"),
+        }),
+        expect.anything()
+      );
+    });
+
+    it("does not include contentDisposition when returnUrl=true but contentDisposition is omitted", async () => {
+      const app = createBlobTestApp();
+      await mcpPost(
+        app,
+        toolCallRequest("blob-read", {
+          containerName: "test",
+          blobName: "hello.txt",
+          returnUrl: true,
+        })
+      ).expect(200);
+
+      const call = (generateBlobSASQueryParameters as any).mock.calls[0][0];
+      expect(call.contentDisposition).toBeUndefined();
+    });
   });
 
   describe("blob-upload-from-url", () => {

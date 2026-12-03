@@ -39,6 +39,7 @@ import {
   validateContainerPermissions,
   getBlobServiceBaseUrl,
 } from "../config.js";
+import { buildContentDisposition } from "../utils/content-disposition.js";
 
 /**
  * Register all 14 Blob Storage tools on the given MCP server.
@@ -353,7 +354,7 @@ export function registerBlobTools(server: McpServer): void {
 
   server.tool(
     "blob-read",
-    "Download a blob's content. By default returns base64-encoded content (use 'util-from-base64' to decode text). Alternatively, set returnUrl=true to get a time-limited SAS URL for direct browser/client access instead of the raw content. Supports version-specific reads via versionId and partial reads via maxBytes. Returns JSON with 'blobName', 'contentType', 'size', and either 'contentBase64' or 'url' depending on mode.",
+    "Download a blob's content. By default returns base64-encoded content (use 'util-from-base64' to decode text). Alternatively, set returnUrl=true to get a time-limited SAS URL for direct browser/client access instead of the raw content. When using returnUrl, set contentDisposition='attachment' to force browsers to save the file instead of opening it. Supports version-specific reads via versionId and partial reads via maxBytes. Returns JSON with 'blobName', 'contentType', 'size', and either 'contentBase64' or 'url' depending on mode.",
     {
       containerName: z.string().describe("Name of the container holding the blob (e.g. 'my-data-2024')"),
       blobName: z.string().describe("Full blob name including virtual directory path (e.g. 'reports/2024/q1-summary.pdf')"),
@@ -367,6 +368,10 @@ export function registerBlobTools(server: McpServer): void {
         .optional()
         .default(24)
         .describe("Hours until the SAS URL expires (only used when returnUrl=true, default: 24)"),
+      contentDisposition: z
+        .enum(["attachment", "inline"])
+        .optional()
+        .describe("Only used when returnUrl=true. When set to 'attachment', the SAS URL includes a Content-Disposition response header override (rscd) that forces the browser to save the file with its original name and type instead of opening it in the tab. 'inline' keeps the default browser behaviour. Omit to leave the header unset."),
       versionId: z
         .string()
         .optional()
@@ -377,7 +382,7 @@ export function registerBlobTools(server: McpServer): void {
         .describe("When provided, returns only up to this many bytes from the start of the blob. The response includes truncated: true when the blob is larger than maxBytes."),
       format: formatSchema,
     },
-    async ({ containerName, blobName, returnUrl, sasExpiryHours, versionId, maxBytes, format }) => {
+    async ({ containerName, blobName, returnUrl, sasExpiryHours, contentDisposition, versionId, maxBytes, format }) => {
       const client = await getBlobServiceClient();
       const containerClient = client.getContainerClient(containerName);
 
@@ -386,15 +391,24 @@ export function registerBlobTools(server: McpServer): void {
         const { expiresOn } = resolveSasExpiry(undefined, sasExpiryHours);
         const credential = getSharedKeyCredential();
         const protocol = getSasProtocol();
+
+        // Build optional Content-Disposition override for the SAS rscd parameter
+        const sasValues: Record<string, unknown> = {
+          containerName,
+          blobName,
+          permissions: BlobSASPermissions.parse("r"),
+          startsOn: new Date(),
+          expiresOn,
+          protocol,
+        };
+        if (contentDisposition === "attachment") {
+          sasValues.contentDisposition = buildContentDisposition(blobName);
+        } else if (contentDisposition === "inline") {
+          sasValues.contentDisposition = "inline";
+        }
+
         const sasToken = generateBlobSASQueryParameters(
-          {
-            containerName,
-            blobName,
-            permissions: BlobSASPermissions.parse("r"),
-            startsOn: new Date(),
-            expiresOn,
-            protocol,
-          },
+          sasValues as any,
           credential
         ).toString();
         const baseUrl = getBlobServiceBaseUrl();
@@ -647,7 +661,7 @@ export function registerBlobTools(server: McpServer): void {
 
   server.tool(
     "blob-get-sas-url",
-    "Generate a time-limited SAS (Shared Access Signature) URL for a specific blob. Use this to grant temporary, scoped access to a blob without exposing storage account keys — ideal for sharing download links with external clients or embedding in web pages. Returns JSON with 'url' (the full SAS URL), 'sasToken', and 'expiresOn' (ISO 8601).",
+    "Generate a time-limited SAS (Shared Access Signature) URL for a specific blob. Use this to grant temporary, scoped access to a blob without exposing storage account keys — ideal for sharing download links with external clients or embedding in web pages. Set contentDisposition='attachment' to force browsers to save the file instead of opening it (the real content type and filename are preserved via RFC 6266 headers). Returns JSON with 'url' (the full SAS URL), 'sasToken', and 'expiresOn' (ISO 8601).",
     {
       containerName: z.string().describe("Name of the container holding the blob (e.g. 'my-data-2024')"),
       blobName: z.string().describe("Full blob name including virtual directory path (e.g. 'reports/2024/q1-summary.pdf')"),
@@ -665,9 +679,13 @@ export function registerBlobTools(server: McpServer): void {
         .optional()
         .default("r")
         .describe("SAS permissions string — combine: r=read, w=write, d=delete, l=list (default: 'r')"),
+      contentDisposition: z
+        .enum(["attachment", "inline"])
+        .optional()
+        .describe("When set to 'attachment', the SAS URL includes a Content-Disposition response header override (rscd) that forces the browser to save the file with its original name and type instead of opening it in the tab. 'inline' keeps the default browser behaviour. Omit to leave the header unset."),
       format: formatSchema,
     },
-    async ({ containerName, blobName, expiryHours, expiryMinutes, permissions, format }) => {
+    async ({ containerName, blobName, expiryHours, expiryMinutes, permissions, contentDisposition, format }) => {
       // Validate permissions via SDK parser
       const parsedPermissions = validateBlobPermissions(permissions);
       // Resolve expiry with ceiling enforcement
@@ -675,15 +693,24 @@ export function registerBlobTools(server: McpServer): void {
 
       const credential = getSharedKeyCredential();
       const protocol = getSasProtocol();
+
+      // Build optional Content-Disposition override for the SAS rscd parameter
+      const sasValues: Record<string, unknown> = {
+        containerName,
+        blobName,
+        permissions: parsedPermissions,
+        startsOn: new Date(),
+        expiresOn,
+        protocol,
+      };
+      if (contentDisposition === "attachment") {
+        sasValues.contentDisposition = buildContentDisposition(blobName);
+      } else if (contentDisposition === "inline") {
+        sasValues.contentDisposition = "inline";
+      }
+
       const sasToken = generateBlobSASQueryParameters(
-        {
-          containerName,
-          blobName,
-          permissions: parsedPermissions,
-          startsOn: new Date(),
-          expiresOn,
-          protocol,
-        },
+        sasValues as any,
         credential
       ).toString();
 

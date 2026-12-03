@@ -36,6 +36,7 @@ import {
 } from "../config.js";
 import { parseDisabledTools } from "../utils/disabled-tools.js";
 import { describeEndpoint } from "../utils/safe-url.js";
+import { buildContentDisposition } from "../utils/content-disposition.js";
 
 /**
  * Register all 8 utility tools on the given MCP server.
@@ -104,7 +105,7 @@ export function registerUtilityTools(server: McpServer): void {
 
   server.tool(
     "util-refresh-blob-sas",
-    "Generate a fresh SAS (Shared Access Signature) URL for a specific blob. Use this to replace an expired SAS URL, or as a standalone alternative to 'blob-get-sas-url'. Returns JSON with 'url' (the full SAS URL), 'sasToken', 'expiresOn' (ISO 8601), and 'permissions'.",
+    "Generate a fresh SAS (Shared Access Signature) URL for a specific blob. Use this to replace an expired SAS URL, or as a standalone alternative to 'blob-get-sas-url'. Set contentDisposition='attachment' to force browsers to save the file instead of opening it (the real content type and filename are preserved via RFC 6266 headers). Returns JSON with 'url' (the full SAS URL), 'sasToken', 'expiresOn' (ISO 8601), and 'permissions'.",
     {
       containerName: z.string().describe("Name of the container holding the blob (e.g. 'my-data-2024')"),
       blobName: z.string().describe("Full blob name including virtual directory path (e.g. 'reports/2024/q1-summary.pdf')"),
@@ -122,9 +123,13 @@ export function registerUtilityTools(server: McpServer): void {
         .optional()
         .default("r")
         .describe("SAS permissions string — combine: r=read, w=write, d=delete, l=list (default: 'r')"),
+      contentDisposition: z
+        .enum(["attachment", "inline"])
+        .optional()
+        .describe("When set to 'attachment', the SAS URL includes a Content-Disposition response header override (rscd) that forces the browser to save the file with its original name and type instead of opening it in the tab. 'inline' keeps the default browser behaviour. Omit to leave the header unset."),
       format: formatSchema,
     },
-    async ({ containerName, blobName, expiryHours, expiryMinutes, permissions, format }) => {
+    async ({ containerName, blobName, expiryHours, expiryMinutes, permissions, contentDisposition, format }) => {
       // Validate permissions via SDK parser
       const parsedPermissions = validateBlobPermissions(permissions);
       // Resolve expiry with ceiling enforcement
@@ -132,15 +137,24 @@ export function registerUtilityTools(server: McpServer): void {
 
       const credential = getSharedKeyCredential();
       const protocol = getSasProtocol();
+
+      // Build optional Content-Disposition override for the SAS rscd parameter
+      const sasValues: Record<string, unknown> = {
+        containerName,
+        blobName,
+        permissions: parsedPermissions,
+        startsOn: new Date(),
+        expiresOn,
+        protocol,
+      };
+      if (contentDisposition === "attachment") {
+        sasValues.contentDisposition = buildContentDisposition(blobName);
+      } else if (contentDisposition === "inline") {
+        sasValues.contentDisposition = "inline";
+      }
+
       const sasToken = generateBlobSASQueryParameters(
-        {
-          containerName,
-          blobName,
-          permissions: parsedPermissions,
-          startsOn: new Date(),
-          expiresOn,
-          protocol,
-        },
+        sasValues as any,
         credential
       ).toString();
 

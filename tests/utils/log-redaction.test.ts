@@ -4,7 +4,7 @@
  * Log Analytics) or to the OTel log exporter.
  */
 
-import { logs } from "@opentelemetry/api-logs";
+import { logs } from "@opentelemetry/api";
 import {
   LOG_REDACTED,
   isSensitiveAttributeName,

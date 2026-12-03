@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] -- 2026-12-02
+
+### Added
+
+- **`contentDisposition` parameter on SAS URL tools** -- `blob-get-sas-url`, `blob-read` (when `returnUrl=true`), and `util-refresh-blob-sas` now accept an optional `contentDisposition` parameter (`"attachment"` or `"inline"`). When set to `"attachment"`, the generated SAS URL includes a `rscd` (response content-disposition) override header built to RFC 6266/8187 with proper UTF-8 `filename*` encoding for non-ASCII filenames. When set to `"inline"`, the browser displays the file directly. When omitted (default), behaviour is unchanged.
+- **`content-disposition.ts` utility** (`src/utils/content-disposition.ts`) -- new helper module with `buildContentDisposition(blobName)` that extracts the filename from a virtual directory path, creates an ASCII-safe `filename` fallback and a percent-encoded `filename*=UTF-8''...` parameter per RFC 8187. Handles edge cases: nested paths, no extension, multiple dots, non-ASCII characters (CJK, accented), quotes, backslashes, trailing slashes, and empty strings.
+- **26 new unit tests** -- 16 tests in `tests/utils/content-disposition.test.ts` for the helper module, 6 tests in `tests/tools/blob-tools.test.ts` (4 for `blob-get-sas-url`, 2 for `blob-read`), and 4 tests in `tests/tools/utility-tools.test.ts` for `util-refresh-blob-sas`. Total test count increases from 572 to **598** across 33 test files.
+
+### Changed
+
+- **OpenTelemetry v3 migration** -- all `@opentelemetry/*` packages upgraded from v2 to v3. The separate `@opentelemetry/api-logs` package was merged into `@opentelemetry/api` in v1.10.0; imports in [`otel-logger.ts`](src/utils/otel-logger.ts) and [`log-redaction.test.ts`](tests/utils/log-redaction.test.ts) updated accordingly. Package versions: `@opentelemetry/api` 1.10.0, `@opentelemetry/sdk-node` 0.302.0, `@opentelemetry/resources` 3.1.2, `@opentelemetry/sdk-metrics` 3.1.2, `@opentelemetry/sdk-logs` 3.1.2, `@opentelemetry/auto-instrumentations-node` 0.83.1, exporters 0.302.0, `@opentelemetry/semantic-conventions` 1.45.0.
+
+### Security
+
+- **npm audit** -- resolved all vulnerabilities. Zero `npm audit` findings. The previous moderate `@opentelemetry/instrumentation-http` vulnerability (GHSA-3v2p-hm54-8qcq) is fixed by the OTel v3 migration above.
+- **Dependency updates** -- `@azure/identity`, `@modelcontextprotocol/sdk`, `express`, `express-rate-limit`, `supertest`, `vitest`, `@vitest/coverage-v8`, `glob`, and `minimatch` updated to latest stable versions.
+
 ## [1.4.2] -- 2026-11-12
 
 ### Security

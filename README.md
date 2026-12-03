@@ -85,10 +85,21 @@ mcp-azure-storage/
 │   │   ├── fileshare-tools.ts     #  8 tools -- share/directory/file operations
 │   │   └── utility-tools.ts       #  8 tools -- base64, SAS refresh, MIME lookup, upload info, store-info
 │   ├── utils/
+│   │   ├── content-disposition.ts # RFC 6266/8187 Content-Disposition header builder for SAS URLs
+│   │   ├── credentials.ts         # Constant-time API key comparison (SHA-256 + timingSafeEqual)
+│   │   ├── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
 │   │   ├── errors.ts              # Structured error mapping + server.tool() wrapper
 │   │   ├── format.ts              # Response formatting (JSON/HTML/MD) utility
+│   │   ├── log-redaction.ts       # Credential/secret redaction for log attributes and messages
+│   │   ├── metrics.ts             # OTel counters (requests, errors, stale sessions, starts)
 │   │   ├── otel-logger.ts         # Structured logger with dual console + OTel log record output
-│   │   └── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
+│   │   ├── pii-scrubber.ts        # SHA-256 hashing of blob/container names in telemetry
+│   │   ├── rate-limit-key.ts      # API-key-aware rate limit identity builder
+│   │   ├── safe-url.ts            # Strip secrets from URLs for safe display
+│   │   ├── startup-banner.ts      # Server startup banner (state words only, no secrets)
+│   │   └── tls.ts                 # TLS certificate loading, validation, hot-reload watcher
+│   ├── types/
+│   │   └── busboy.d.ts            # Type declarations for busboy streaming parser
 │   └── resources/
 │       ├── blob-resources.ts      #  4 resources -- containers, blobs, properties
 │       ├── fileshare-resources.ts #  4 resources -- shares, files, properties
@@ -111,20 +122,25 @@ mcp-azure-storage/
 │   ├── setup.ts                   # Test env bootstrap (dummy credentials)
 │   ├── config.test.ts             # Config module tests
 │   ├── instrumentation.test.ts    # OTel instrumentation bootstrap tests
+│   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
 │   ├── session-attributes.test.ts # Session attribute extraction tests
+│   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
+│   ├── tls-server.test.ts         # TLS termination and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
 │   ├── helpers/
-│   │   └── mcp-test-harness.ts    # Stateless MCP endpoint + SSE-aware helpers
+│   │   ├── mcp-test-harness.ts    # Stateless MCP endpoint + SSE-aware helpers
+│   │   ├── server-process.ts      # Child-process server launcher for security tests
+│   │   └── tls-cert-helper.ts     # Self-signed certificate generator for TLS tests
 │   ├── middleware/
 │   │   ├── api-key.test.ts        # API key auth tests (503/401/403/pass-through)
 │   │   ├── disabled-tools.test.ts # Disabled-tool gating tests
 │   │   └── rate-limit.test.ts     # Rate limiting tests
 │   ├── tools/
-│   │   ├── blob-tools.test.ts           # Mock Azure Blob SDK + SSRF + lifecycle
+│   │   ├── blob-tools.test.ts           # Mock Azure Blob SDK + SSRF + lifecycle + SAS
 │   │   ├── queue-tools.test.ts          # Mock Azure Queue SDK + lease renewal
 │   │   ├── table-tools.test.ts          # Mock Azure Tables SDK
 │   │   ├── fileshare-tools.test.ts      # Mock Azure File Share SDK
-│   │   ├── utility-tools.test.ts        # base64, MIME, container name, upload URL
+│   │   ├── utility-tools.test.ts        # base64, MIME, container name, SAS refresh, store-info
 │   │   └── structured-errors.test.ts    # Error mapping, SAS sanitisation, MCP integration
 │   ├── resources/
 │   │   ├── blob-resources.test.ts       # List cap, download guard
@@ -132,13 +148,25 @@ mcp-azure-storage/
 │   │   ├── table-resources.test.ts      # List cap, entity lookup
 │   │   └── fileshare-resources.test.ts  # List cap, size guard
 │   ├── utils/
+│   │   ├── content-disposition.test.ts  # RFC 6266/8187 Content-Disposition builder
 │   │   ├── format.test.ts              # JSON/HTML/MD formatting
-│   │   └── otel-logger.test.ts         # OTel logger dual-output tests
+│   │   ├── log-redaction.test.ts       # Credential redaction in log attributes/messages
+│   │   ├── metrics.test.ts             # OTel counter utilities and tool-name sanitisation
+│   │   ├── otel-logger.test.ts         # OTel logger dual-output tests
+│   │   ├── pii-scrubber.test.ts        # Blob/container/URL scrubbing for telemetry
+│   │   ├── rate-limit-key.test.ts      # Rate limit identity builder tests
+│   │   ├── safe-url.test.ts            # URL secret stripping tests
+│   │   ├── startup-banner.test.ts      # Startup banner state-word safety tests
+│   │   ├── telemetry-scrub.test.ts     # HTTP/undici span scrubbing tests
+│   │   ├── tls-fixtures.test.ts        # TLS certificate fixture generation tests
+│   │   ├── tls-logging.test.ts         # TLS watcher log-path redaction tests
+│   │   └── tls.test.ts                 # TLS option creation and validation tests
 │   └── integration/
-│       ├── blob-integration.test.ts     # Azurite blob CRUD smoke test
-│       ├── queue-integration.test.ts    # Azurite queue CRUD smoke test
-│       ├── table-integration.test.ts    # Azurite table CRUD smoke test
-│       └── upload-integration.test.ts   # Streaming upload integration tests
+│       ├── blob-integration.test.ts               # Azurite blob CRUD smoke test
+│       ├── queue-integration.test.ts              # Azurite queue CRUD smoke test
+│       ├── table-integration.test.ts              # Azurite table CRUD smoke test
+│       ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
+│       └── upload-integration.test.ts             # Streaming upload integration tests
 ├── infra/
 │   ├── main.bicep                 # Full Azure infrastructure (Container Apps, Storage, OTel sidecar, alerts)
 │   └── main.parameters.json       # Bicep parameter defaults
@@ -304,12 +332,12 @@ if (response.isError) {
 | `blob-create` | Upload or overwrite a blob (base64 content). MIME type is auto-detected from extension. Use `util-to-base64` to encode text first. Best for small/text files. |
 | `blob-upload-from-url` | Upload a file by URL — the server fetches it server-side. **Ideal for large/binary files** (PDFs, images) that exceed LLM context limits. No base64 encoding needed. |
 | `blob-head` | Get blob properties (metadata, content type, size, tier, immutability, legal hold) without downloading content. Supports version-specific lookups via `versionId`. Use to inspect a blob's state before reading, deleting, or changing its tier. |
-| `blob-read` | Download blob content as base64, or set `returnUrl=true` to get a time-limited SAS URL instead. Use `util-from-base64` to decode text. Supports version-specific reads via `versionId` and partial reads via `maxBytes` (returns `truncated: true` when the blob is larger). |
+| `blob-read` | Download blob content as base64, or set `returnUrl=true` to get a time-limited SAS URL instead. Use `util-from-base64` to decode text. Supports version-specific reads via `versionId`, partial reads via `maxBytes` (returns `truncated: true` when the blob is larger), and `contentDisposition` (`"attachment"` or `"inline"`) to control browser download behaviour when using SAS URLs. |
 | `blob-delete` | **Destructive** — permanently delete a blob and its snapshots. Supports version-specific deletion via `versionId`. Returns a structured `immutable` error if the blob has an immutability policy or legal hold. |
 | `blob-delete-batch` | **Destructive** — delete up to 256 blobs in a single request using the Azure Blob Batch API. Blobs that do not exist are reported as `not_found` (safe for retries). Per-blob errors (e.g. 429, 503) are reported individually in the results array, not thrown. Use instead of `blob-delete` when removing several blobs efficiently. |
 | `blob-set-metadata` | Replace all custom metadata on a blob. Include existing keys you want to keep — this is a full replacement. |
 | `blob-set-tier` | Change a blob's access tier (Hot, Cool, or Archive). Use for lifecycle cost optimisation. Moving to Archive is **potentially destructive** — archived blobs must be rehydrated before reading, which can take hours. Supports version-specific tier changes via `versionId` and `rehydratePriority` (High or Standard). |
-| `blob-get-sas-url` | Generate a time-limited SAS URL for a specific blob. Use to grant temporary access without exposing account keys. |
+| `blob-get-sas-url` | Generate a time-limited SAS URL for a specific blob. Use to grant temporary access without exposing account keys. Set `contentDisposition` to `"attachment"` to force file download, or `"inline"` to display in the browser. |
 | `blob-get-container-sas` | Generate a time-limited SAS token for an entire container. Returns both the token and a ready-to-use connection string. |
 
 ### Queue Storage (8 tools)
@@ -354,7 +382,7 @@ if (response.isError) {
 |------|-------------|
 | `util-to-base64` | Encode text to base64. Use BEFORE `blob-create` or `fileshare-upload-file` for text content. |
 | `util-from-base64` | Decode base64 to text. Use AFTER `blob-read` or `fileshare-read-file` for text content. Not suitable for binary files. |
-| `util-refresh-blob-sas` | Generate a fresh SAS URL for a specific blob. Use to replace an expired SAS URL. |
+| `util-refresh-blob-sas` | Generate a fresh SAS URL for a specific blob. Use to replace an expired SAS URL. Set `contentDisposition` to `"attachment"` to force file download, or `"inline"` to display in the browser. |
 | `util-refresh-container-sas` | Generate a fresh SAS token + connection string for a container. Use to replace an expired container SAS. |
 | `util-get-content-type` | MIME type lookup by file name or extension. Returns `application/octet-stream` for unrecognised types. |
 | `util-to-container-name` | Sanitise arbitrary text (email, URL, display name) into a valid Azure container name. Use BEFORE `blob-container-create`. |
@@ -1405,17 +1433,24 @@ set TEST_INTEGRATION=1&& set TEST_UPLOAD_LARGE=1&& vitest run --config vitest.in
 
 The [`.github/workflows/ci.yml`](.github/workflows/ci.yml) workflow runs on every push and PR to `main`:
 
-1. **Unit tests** — Node 20 + 22 matrix, with coverage upload on Node 22
-2. **Integration tests** — Azurite service container, Node 22, blob/queue/table CRUD
+1. **Unit tests** — Node 26, with coverage upload
+2. **Integration tests** — Azurite service container, Node 26, blob/queue/table CRUD
 
 ### Test Architecture
 
 ```
 tests/
-├── helpers/mcp-test-harness.ts    # createTestApp(), mcpPost(), SSE parsers
+├── setup.ts                       # Test env bootstrap (dummy credentials)
+├── helpers/
+│   ├── mcp-test-harness.ts        # createTestApp(), mcpPost(), SSE parsers
+│   ├── server-process.ts          # Child-process server launcher for security tests
+│   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
 ├── config.test.ts                 # getStorageConfig singleton + env vars
 ├── instrumentation.test.ts        # OTel instrumentation bootstrap tests
+├── server-security.test.ts        # CWE-312/798 regression (banner, rate-limit, auth)
 ├── session-attributes.test.ts     # Session attribute extraction tests
+├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
+├── tls-server.test.ts             # TLS termination and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
 ├── middleware/
 │   ├── api-key.test.ts            # Auth middleware (503/401/403/pass-through)
@@ -1434,13 +1469,25 @@ tests/
 │   ├── table-resources.test.ts
 │   └── fileshare-resources.test.ts
 ├── utils/
-│   ├── format.test.ts             # JSON/HTML/MD formatting
-│   └── otel-logger.test.ts        # OTel logger dual-output tests
+│   ├── content-disposition.test.ts  # RFC 6266/8187 Content-Disposition builder
+│   ├── format.test.ts               # JSON/HTML/MD formatting
+│   ├── log-redaction.test.ts        # Credential redaction tests
+│   ├── metrics.test.ts              # OTel counter and tool-name sanitisation tests
+│   ├── otel-logger.test.ts          # OTel logger dual-output tests
+│   ├── pii-scrubber.test.ts         # Blob/container/URL scrubbing tests
+│   ├── rate-limit-key.test.ts       # Rate limit identity builder tests
+│   ├── safe-url.test.ts             # URL secret stripping tests
+│   ├── startup-banner.test.ts       # Startup banner state-word safety tests
+│   ├── telemetry-scrub.test.ts      # HTTP/undici span scrubbing tests
+│   ├── tls-fixtures.test.ts         # TLS certificate fixture generation tests
+│   ├── tls-logging.test.ts          # TLS watcher log-path redaction tests
+│   └── tls.test.ts                  # TLS option creation and validation tests
 └── integration/                   # Real CRUD against Azurite (gated by TEST_INTEGRATION)
-    ├── blob-integration.test.ts     # Blob CRUD + head + set-tier + versioned reads
-    ├── queue-integration.test.ts    # Queue CRUD + update-message + renew-lease
-    ├── upload-integration.test.ts   # Streaming upload via POST /upload (large tests gated)
-    └── table-integration.test.ts    # Table CRUD smoke test
+    ├── blob-integration.test.ts               # Blob CRUD + head + set-tier + versioned reads
+    ├── queue-integration.test.ts              # Queue CRUD + update-message + renew-lease
+    ├── table-integration.test.ts              # Table CRUD smoke test
+    ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
+    └── upload-integration.test.ts             # Streaming upload via POST /upload (large tests gated)
 ```
 
 ---

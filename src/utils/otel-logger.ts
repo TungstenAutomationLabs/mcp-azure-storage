@@ -12,8 +12,7 @@
  * @module utils/otel-logger
  */
 
-import { logs, SeverityNumber } from "@opentelemetry/api-logs";
-import { context, trace } from "@opentelemetry/api";
+import { logs, SeverityNumber, context, trace } from "@opentelemetry/api";
 import { redactLogAttributes, redactLogMessage, type LogAttributeValue } from "./log-redaction.js";
 
 /** Message written in place of a record whose redaction failed. */
