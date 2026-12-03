@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] -- 2026-12-03
+
+### Fixed
+
+- **CI integration test failure** -- the telemetry scrubbing integration test ([`telemetry-scrub-integration.test.ts`](tests/integration/telemetry-scrub-integration.test.ts:24)) imported from `@opentelemetry/sdk-trace-node` and `@opentelemetry/sdk-trace-base`, which were merged into `@opentelemetry/sdk-trace` in OTel v3. `NodeTracerProvider` replaced with `TracerProvider`; all trace imports consolidated to `@opentelemetry/sdk-trace`. Added `@opentelemetry/instrumentation-undici` as a direct devDependency (previously only transitively available via `auto-instrumentations-node`).
+
+### Added
+
+- **Local Veracode security scanning** ([`scripts/veracode-scan.ps1`](scripts/veracode-scan.ps1)) -- PowerShell script to run the Veracode Pipeline Scanner locally. Downloads the scanner JAR on first run, packages `src/` + `dist/` into a ZIP, and reports SAST findings to `.veracode/results.json`. Reads `VERACODE_API_ID` and `VERACODE_API_KEY` from `.env`, environment variables, or `-ApiId`/`-ApiKey` parameters. Requires Java 8+. Run via `npm run veracode:scan`. Results stay local -- intentionally not published to GitHub artefacts on a public repository.
+- **`veracode:scan` npm script** -- shortcut for local Veracode scanning.
+- **Veracode credentials in `.env.example`** -- documented `VERACODE_API_ID` and `VERACODE_API_KEY` in the env reference file.
+
 ## [1.5.0] -- 2026-12-02
 
 ### Added

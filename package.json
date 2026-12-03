@@ -1,6 +1,6 @@
 {
   "name": "mcp-azure-storage",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "MCP server for Azure Storage -- Blob, Queue, Table, and File Share",
   "type": "module",
   "main": "dist/server.js",
@@ -23,7 +23,8 @@
     "azd:test:deploy": "azd deploy --environment mcp-storage-test",
     "acr:setup": "pwsh ./scripts/setup-acr.ps1",
     "acr:push": "pwsh ./scripts/push-to-acr.ps1",
-    "acr:push:tag": "pwsh ./scripts/push-to-acr.ps1 -Tag"
+    "acr:push:tag": "pwsh ./scripts/push-to-acr.ps1 -Tag",
+    "veracode:scan": "pwsh ./scripts/veracode-scan.ps1"
   },
   "keywords": [
     "mcp",
@@ -62,6 +63,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@opentelemetry/instrumentation-undici": "^0.35.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^25.5.0",

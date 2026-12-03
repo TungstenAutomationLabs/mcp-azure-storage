@@ -21,12 +21,12 @@
  * @module tests/integration/telemetry-scrub-integration
  */
 
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import {
+  TracerProvider,
   SimpleSpanProcessor,
   InMemorySpanExporter,
   ReadableSpan,
-} from "@opentelemetry/sdk-trace-base";
+} from "@opentelemetry/sdk-trace";
 import { UndiciInstrumentation } from "@opentelemetry/instrumentation-undici";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import {
@@ -125,7 +125,7 @@ function scrubSpanUrlAttributes(span: any, outbound: boolean): void {
 
 describe.skipIf(SKIP)("telemetry scrubbing integration (Azurite)", () => {
   let exporter: InMemorySpanExporter;
-  let provider: NodeTracerProvider;
+  let provider: TracerProvider;
   let blobServiceClient: BlobServiceClient;
   const containerName = `test-scrub-${Date.now()}`;
 
@@ -143,7 +143,7 @@ describe.skipIf(SKIP)("telemetry scrubbing integration (Azurite)", () => {
       },
     });
 
-    provider = new NodeTracerProvider({
+    provider = new TracerProvider({
       spanProcessors: [new SimpleSpanProcessor(exporter)],
     });
     provider.register();

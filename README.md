@@ -1433,8 +1433,34 @@ set TEST_INTEGRATION=1&& set TEST_UPLOAD_LARGE=1&& vitest run --config vitest.in
 
 The [`.github/workflows/ci.yml`](.github/workflows/ci.yml) workflow runs on every push and PR to `main`:
 
-1. **Unit tests** — Node 26, with coverage upload
-2. **Integration tests** — Azurite service container, Node 26, blob/queue/table CRUD
+1. **Unit tests** -- Node 26, with coverage upload
+2. **Integration tests** -- Azurite service container, Node 26, blob/queue/table CRUD
+
+### Veracode Security Scanning (Local)
+
+The [`scripts/veracode-scan.ps1`](scripts/veracode-scan.ps1) script runs the Veracode Pipeline Scanner locally for SAST (static analysis). Results are saved to `.veracode/results.json` and never published to GitHub -- this is intentional for a public repository where artefacts would expose specific vulnerability details.
+
+**Prerequisites:** Java 8+ on PATH, Veracode API credentials.
+
+**Credentials** are read in this priority order:
+1. `-ApiId` / `-ApiKey` parameters
+2. `VERACODE_API_ID` / `VERACODE_API_KEY` environment variables
+3. `VERACODE_API_ID` / `VERACODE_API_KEY` in `.env`
+
+```powershell
+# Option 1: Add credentials to .env (recommended)
+# VERACODE_API_ID=your-api-id
+# VERACODE_API_KEY=your-api-key
+npm run veracode:scan
+
+# Option 2: Pass as parameters
+pwsh ./scripts/veracode-scan.ps1 -ApiId "your-id" -ApiKey "your-key"
+
+# Option 3: Skip build if already compiled
+pwsh ./scripts/veracode-scan.ps1 -SkipBuild
+```
+
+The script downloads the Veracode pipeline scanner JAR on first run (cached in `.veracode/`), packages `src/` + `dist/` + `package.json` into a ZIP, and reports findings with CWE details.
 
 ### Test Architecture
 

@@ -46,3 +46,6 @@ plans/
 
 # Vitest 5 generated reports/artifacts:
 .vitest/
+
+# Veracode local scan artefacts:
+.veracode/
