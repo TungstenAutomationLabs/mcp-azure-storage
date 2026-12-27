@@ -25,7 +25,7 @@ import https from "node:https";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import { createApiKeyAuth } from "./middleware/api-key.js";
 import { getStorageConfig } from "./config.js";
 import { getCustomerSettings } from "./accounts/customer-settings.js";

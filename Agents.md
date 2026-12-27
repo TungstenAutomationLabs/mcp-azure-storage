@@ -26,10 +26,10 @@
 
 This is an MCP (Model Context Protocol) server exposing **43 tools** and **12 resources** for Azure Storage (Blob, Queue, Table, File Share) over HTTP. It is built with:
 
-- **Runtime:** Node.js 26+ (ESM), TypeScript 6.x
+- **Runtime:** Node.js 26+ (ESM), TypeScript 7.x
 - **Framework:** Express 5.x with MCP SDK (`@modelcontextprotocol/sdk`)
 - **Azure SDK:** `@azure/storage-blob`, `@azure/storage-queue`, `@azure/data-tables`, `@azure/storage-file-share`
-- **Observability:** OpenTelemetry v3 (api 1.10+, sdk-node 0.302+), optional OTel Collector sidecar
+- **Observability:** OpenTelemetry v3 (api 1.10+, sdk-node 0.303+), optional OTel Collector sidecar
 - **Testing:** Vitest 5.x with `vi.mock` for Azure SDKs, supertest for HTTP, Azurite for integration
 - **Deployment:** Azure Container Apps via Bicep IaC + `azd` CLI
 
