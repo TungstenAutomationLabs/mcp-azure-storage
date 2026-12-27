@@ -33,10 +33,10 @@ export interface CustomerMode {
  * @param settings - The customer map settings (accounts/customer-settings).
  * @param reader   - Tests pass their own; by default each customer's Key Vault
  *   is read with the server's managed identity.
- * @throws {CustomerMapError} When the map cannot be read or fails its check.
+ * @throws {CustomerMapError} (a rejection) When the map cannot be read or fails its check.
  */
-export function startCustomerMode(settings: CustomerSettings, reader?: SecretReader): CustomerMode {
-  const initial = loadCustomerMap(settings);
+export async function startCustomerMode(settings: CustomerSettings, reader?: SecretReader): Promise<CustomerMode> {
+  const initial = await loadCustomerMap(settings);
   const { map } = initial;
   const registry = new CustomerRegistry({
     settings,

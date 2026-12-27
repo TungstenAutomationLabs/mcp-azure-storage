@@ -98,7 +98,6 @@ mcp-azure-storage/
 │   │   ├── fileshare-tools.ts     #  8 tools -- share/directory/file operations
 │   │   └── utility-tools.ts       #  8 tools -- base64, SAS refresh, MIME lookup, upload info, store-info
 │   ├── utils/
-│   │   ├── concurrency.ts         # Bounded concurrency for independent async jobs
 │   │   ├── content-disposition.ts # RFC 6266/8187 Content-Disposition header builder for SAS URLs
 │   │   ├── credentials.ts         # Constant-time API key comparison (SHA-256 + timingSafeEqual)
 │   │   ├── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
@@ -657,9 +656,9 @@ From each customer's own vault the server reads two secrets with its **managed i
 - the secret the map names in `secrets.storageServerKey`: the customer's own key to this server;
 - `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` (default `storage-account-key`): the customer's storage account key.
 
-Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key. A frozen customer is not served, but its key (never its account key) is still read so that no other customer can be given the same key.
+Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key. A frozen customer is not served, but its key (never its account key) is still read so that no other customer can be given the same key. Keep the server's read on a frozen customer's key: a frozen key that cannot be read cannot be compared, and is logged as an error until it can.
 
-The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the tick that still leaves one reload interval and one vault timeout before they expire (so a read always lands in time), and never used past it; only a SHA-256 digest of each customer's key is held in memory. So:
+The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the tick that still leaves one reload interval and two vault timeouts before they expire (so a read always lands in time), and never used past it; only a SHA-256 digest of each customer's key is held in memory. At most `CUSTOMER_VAULT_CONCURRENCY` vaults are read at once across the server; customers whose secrets are held are read first (soonest to expire first) and customers whose reads fail last, so an unreachable vault never holds back another customer's refresh. So:
 
 - a key rotated in a vault is taken within `CUSTOMER_SECRET_CACHE_SECONDS` (the old key stops working then too);
 - to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS`);
@@ -1394,9 +1393,9 @@ Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#s
 | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. |
 | `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map file read (1 MiB). |
 | `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often the map is checked for a change and due secrets are read again. |
-| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS` plus `CUSTOMER_VAULT_TIMEOUT_MS`. |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS` plus twice `CUSTOMER_VAULT_TIMEOUT_MS`. |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
-| `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once. |
+| `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once, across the whole server. |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
 | `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. |
 | `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. (It is also read by the Azure SDK for the server's own account when `AZURE_USE_MANAGED_IDENTITY=true`, as before.) |

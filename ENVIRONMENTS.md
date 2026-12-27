@@ -270,7 +270,7 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). |
 | `CUSTOMER_MAP_MAX_BYTES` | No | Container settings | The largest map file read (default `1048576`). |
 | `CUSTOMER_MAP_RELOAD_SECONDS` | No | Container settings | How often the map is checked for a change (default `30`). |
-| `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`; longer than the reload interval plus the vault timeout). |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`; longer than the reload interval plus twice the vault timeout). |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | No | Container settings | The longest one Key Vault read may take (default `10000`). |
 | `CUSTOMER_VAULT_CONCURRENCY` | No | Container settings | How many customers' vaults are read at once (default `4`). |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | No | Container settings | The secret in each customer's vault holding its account key (default `storage-account-key`). |

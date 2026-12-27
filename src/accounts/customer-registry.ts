@@ -10,10 +10,16 @@
  * - **Cached with an expiry.** Each customer's two secrets (its key to this
  *   server and its storage account key) are read together and used until
  *   `CUSTOMER_SECRET_CACHE_SECONDS` after the read, never longer: an expired
- *   entry matches nothing. They are read again on a reload tick while at least
- *   one vault timeout remains, so a read that succeeds always lands before the
- *   old secrets expire. A read that fails keeps the entry until its own expiry;
- *   then the customer is refused until a read succeeds.
+ *   entry matches nothing. They are read again on a reload tick while one
+ *   reload interval and two vault timeouts remain (one for a read in progress
+ *   to free its place, one for the read), so a read that succeeds lands before
+ *   the old secrets expire. A read that fails keeps the entry until its own
+ *   expiry; then the customer is refused until a read succeeds.
+ * - **One queue, one cap.** At most `CUSTOMER_VAULT_CONCURRENCY` customers'
+ *   vaults are read at once across the whole process. Customers whose secrets
+ *   are held come first, soonest to expire first; customers whose reads fail,
+ *   or have never succeeded, come last, so a vault that cannot be reached never
+ *   holds back another customer's refresh.
  * - **Dropped at once** when the customer leaves the map, is frozen in it, or
  *   no longer names its key: its account key and served digest are removed in
  *   the same step as the map is applied.
@@ -32,7 +38,6 @@
 
 import crypto from "node:crypto";
 import { customerStorageConfig, type StorageConfig } from "../config.js";
-import { forEachWithLimit } from "../utils/concurrency.js";
 import { debug, info, warn, error as logError } from "../utils/otel-logger.js";
 import { customerStorageAccountName } from "./customer-account-name.js";
 import type { CustomerMap, MappedCustomer } from "./customer-map.js";
@@ -103,6 +108,14 @@ function sameEntry(a: Entry["customer"], served: boolean, b: Entry): boolean {
   return a.vault === b.customer.vault && a.apiKeySecret === b.customer.apiKeySecret && served === b.served;
 }
 
+/** Queue order: customers whose secrets are held first, soonest to expire first; failing ones last. */
+function queueOrder(a: Entry, b: Entry): number {
+  const failingA = a.secrets === null || a.failure !== null ? 1 : 0;
+  const failingB = b.secrets === null || b.failure !== null ? 1 : 0;
+  if (failingA !== failingB) return failingA - failingB;
+  return (a.secrets?.expiresAt ?? Infinity) - (b.secrets?.expiresAt ?? Infinity);
+}
+
 /** Resolve after `promise` settles or `ms` pass, whichever is first. */
 async function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
@@ -125,6 +138,10 @@ export class CustomerRegistry implements CustomerKeyResolver {
   /** Customers refused because their key is burnt (to log each change once). */
   private refusedDuplicates = new Set<string>();
   private readonly inFlight = new Set<Promise<void>>();
+  /** Customers waiting for their vault to be read, and how to tell their run they are done. */
+  private readonly queue: Array<{ entry: Entry; done: () => void }> = [];
+  /** How many customers' vaults are being read now. */
+  private active = 0;
   private readonly now: () => number;
 
   constructor(private readonly deps: CustomerRegistryDeps) {
@@ -189,23 +206,48 @@ export class CustomerRegistry implements CustomerKeyResolver {
   }
 
   /**
-   * Read the secrets of every customer whose secrets are missing or expire
-   * within one reload interval and one vault timeout. Called on each tick.
+   * Queue every customer whose secrets are missing or expire within one reload
+   * interval and two vault timeouts. Called on each tick.
    *
-   * @returns A promise that settles once these reads have finished.
+   * @returns A promise that settles once these customers have been read.
    */
   refreshDue(): Promise<void> {
     const { reloadIntervalMs, vaultTimeoutMs } = this.deps.settings;
-    const horizon = this.now() + reloadIntervalMs + vaultTimeoutMs;
+    const horizon = this.now() + reloadIntervalMs + 2 * vaultTimeoutMs;
     const due = [...this.entries.values()].filter(
       (e) => !e.loading && (!e.secrets || e.secrets.expiresAt <= horizon),
     );
     if (due.length === 0) return Promise.resolve();
-    for (const entry of due) entry.loading = true;
-    const run = forEachWithLimit(due, this.deps.settings.vaultConcurrency, (entry) => this.load(entry));
+    const reads = due.map((entry) => {
+      entry.loading = true;
+      return new Promise<void>((done) => this.queue.push({ entry, done }));
+    });
+    this.pump();
+    const run = Promise.all(reads).then(() => undefined);
     this.inFlight.add(run);
     void run.finally(() => this.inFlight.delete(run));
     return run;
+  }
+
+  /** Start reading queued customers, in queue order, up to the cap. */
+  private pump(): void {
+    while (this.active < this.deps.settings.vaultConcurrency && this.queue.length > 0) {
+      this.queue.sort((a, b) => queueOrder(a.entry, b.entry));
+      const next = this.queue.shift()!;
+      // Removed, frozen or changed while it waited: nothing to read.
+      if (this.entries.get(next.entry.customer.id) !== next.entry) {
+        next.entry.loading = false;
+        next.done();
+        continue;
+      }
+      this.active++;
+      const finish = () => {
+        this.active--;
+        next.done();
+        this.pump();
+      };
+      this.load(next.entry).then(finish, finish);
+    }
   }
 
   /**
@@ -287,10 +329,19 @@ export class CustomerRegistry implements CustomerKeyResolver {
   /** Record a failed read; logged when the reason changes, not on every tick. */
   private fail(entry: Entry, reason: CustomerRefusal): void {
     if (entry.failure !== reason) {
-      const message = entry.served
-        ? "Customer secrets not read: the customer is refused once any secrets held expire"
-        : "Frozen customer's key not read: it cannot be compared with the other keys";
-      warn(message, { customerId: entry.customer.id, reason });
+      if (entry.served) {
+        warn("Customer secrets not read: the customer is refused once any secrets held expire", {
+          customerId: entry.customer.id,
+          reason,
+        });
+      } else {
+        // A frozen key that cannot be read cannot be compared: were it shared
+        // with an active customer, that customer's key would not be caught.
+        logError("Frozen customer's key not read: it cannot be compared with the other customers' keys", {
+          customerId: entry.customer.id,
+          reason,
+        });
+      }
     }
     entry.failure = reason;
   }

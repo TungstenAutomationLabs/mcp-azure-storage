@@ -457,6 +457,80 @@ describe("CustomerRegistry: reads in flight", () => {
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
+  it("reads customers whose secrets are held before customers whose reads fail", async () => {
+    // Twelve vaults that fail slowly sit ahead of A in the map. When A comes
+    // due, its read must start first, not after all of theirs.
+    let now = 1_000_000;
+    const contents: VaultContents = { [A.vault]: standardVaults()[A.vault] };
+    const entries: Record<string, unknown>[] = [];
+    const dead = new Set<string>();
+    for (let i = 0; i < 12; i++) {
+      const id = `t_01${String.fromCharCode(99 + i).repeat(24)}`;
+      const vault = `https://kv-dead-${i}.vault.azure.net`;
+      dead.add(vault);
+      entries.push(mapEntry({ id, vault }));
+    }
+    entries.push(mapEntry(A));
+    const calls: string[] = [];
+    const reader = {
+      async read(vault: string, name: string) {
+        calls.push(vault);
+        if (dead.has(vault)) {
+          await new Promise((r) => setTimeout(r, 5));
+          throw new VaultReadError("timeout");
+        }
+        return contents[vault][name] as string;
+      },
+      forget() {},
+    };
+    const settings = testSettings({ vaultConcurrency: 4, reloadIntervalMs: 30_000, vaultTimeoutMs: 2_000 });
+    const registry = new CustomerRegistry({ settings, reader, baseConfig: getStorageConfig, serverKey: () => SERVER_KEY, now: () => now });
+    await registry.applyMap(map(entries));
+    expect(registry.match(A.apiKey)?.customerId).toBe(A.id);
+
+    now += settings.secretCacheMs - settings.reloadIntervalMs - 2 * settings.vaultTimeoutMs;
+    calls.length = 0;
+    const run = registry.refreshDue();
+    expect(calls[0]).toBe(A.vault);
+    await run;
+    expect(registry.match(A.apiKey)?.customerId).toBe(A.id);
+  });
+
+  it("keeps CUSTOMER_VAULT_CONCURRENCY as one cap across overlapping runs", async () => {
+    const contents: VaultContents = {};
+    const entries: Record<string, unknown>[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = `t_02${String(i).repeat(24)}`;
+      const vault = `https://kv-cap-${i}.vault.azure.net`;
+      contents[vault] = { [API_KEY_SECRET]: `synthetic-cap-key-${i}-${"k".repeat(32)}`, [ACCOUNT_KEY_SECRET]: A.accountKey };
+      entries.push(mapEntry({ id, vault }));
+    }
+    const inFlight = new Set<string>();
+    let peak = 0;
+    const reader = {
+      async read(vault: string, name: string) {
+        inFlight.add(vault);
+        peak = Math.max(peak, inFlight.size);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight.delete(vault);
+        return contents[vault][name] as string;
+      },
+      forget() {},
+    };
+    const registry = new CustomerRegistry({
+      settings: testSettings({ vaultConcurrency: 2 }),
+      reader,
+      baseConfig: getStorageConfig,
+      serverKey: () => SERVER_KEY,
+    });
+    // Two runs that overlap: the first map's customers, then three more.
+    const first = registry.applyMap(map(entries.slice(0, 3)));
+    const second = registry.applyMap(map(entries, 2));
+    await Promise.all([first, second, registry.refreshDue()]);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(registry.customerCount).toBe(6);
+  });
+
   it("reads at most CUSTOMER_VAULT_CONCURRENCY customers at once", async () => {
     const contents: VaultContents = {};
     const entries: Record<string, unknown>[] = [];

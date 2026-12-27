@@ -89,7 +89,7 @@ describe("getCustomerSettings", () => {
     expect((err as Error).message).not.toContain(value);
   });
 
-  it("refuses a secret cache no longer than the reload interval plus the vault timeout", () => {
+  it("refuses a secret cache no longer than the reload interval plus twice the vault timeout", () => {
     expect(() =>
       getCustomerSettings({ ...MAP, CUSTOMER_MAP_RELOAD_SECONDS: "60", CUSTOMER_SECRET_CACHE_SECONDS: "60" }),
     ).toThrow(/CUSTOMER_SECRET_CACHE_SECONDS/);
@@ -98,17 +98,17 @@ describe("getCustomerSettings", () => {
         ...MAP,
         CUSTOMER_MAP_RELOAD_SECONDS: "60",
         CUSTOMER_VAULT_TIMEOUT_MS: "10000",
-        CUSTOMER_SECRET_CACHE_SECONDS: "70",
+        CUSTOMER_SECRET_CACHE_SECONDS: "80",
       }),
-    ).toThrow(/CUSTOMER_MAP_RELOAD_SECONDS plus CUSTOMER_VAULT_TIMEOUT_MS/);
+    ).toThrow(/CUSTOMER_MAP_RELOAD_SECONDS plus twice CUSTOMER_VAULT_TIMEOUT_MS/);
     expect(
       getCustomerSettings({
         ...MAP,
         CUSTOMER_MAP_RELOAD_SECONDS: "60",
         CUSTOMER_VAULT_TIMEOUT_MS: "10000",
-        CUSTOMER_SECRET_CACHE_SECONDS: "71",
+        CUSTOMER_SECRET_CACHE_SECONDS: "81",
       })?.secretCacheMs,
-    ).toBe(71_000);
+    ).toBe(81_000);
   });
 
   it("returns frozen settings", () => {

@@ -28,7 +28,7 @@ afterEach(() => {
 describe("startCustomerMode", () => {
   it("reads the map, then serves each customer once its secrets are read", async () => {
     writeFileSync(file, mapText([mapEntry(A), mapEntry(B, { state: "frozen" })]));
-    const mode = startCustomerMode(testSettings({ mapFile: file }), fakeReader(standardVaults()));
+    const mode = await startCustomerMode(testSettings({ mapFile: file }), fakeReader(standardVaults()));
     try {
       expect(mode.mappedCustomers).toBe(2);
       expect(mode.registry.customerCount).toBe(1);
@@ -39,13 +39,15 @@ describe("startCustomerMode", () => {
     }
   });
 
-  it("stops start-up when the map fails its check", () => {
+  it("stops start-up when the map fails its check", async () => {
     writeFileSync(file, JSON.stringify({ version: 1, serial: 1, customers: [] }));
-    expect(() => startCustomerMode(testSettings({ mapFile: file }), fakeReader(standardVaults()))).toThrow(CustomerMapError);
+    await expect(startCustomerMode(testSettings({ mapFile: file }), fakeReader(standardVaults()))).rejects.toThrow(
+      CustomerMapError,
+    );
   });
 
-  it("stops start-up when the map file is missing", () => {
-    expect(() => startCustomerMode(testSettings({ mapFile: join(dir, "none.json") }), fakeReader({}))).toThrow(
+  it("stops start-up when the map file is missing", async () => {
+    await expect(startCustomerMode(testSettings({ mapFile: join(dir, "none.json") }), fakeReader({}))).rejects.toThrow(
       CustomerMapError,
     );
   });

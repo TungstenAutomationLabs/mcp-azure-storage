@@ -73,10 +73,11 @@ const tlsConfig: TlsConfig | null = getTlsConfig();
 // -- Customer map (optional) ----------------------------------------------------
 // With KD_CUSTOMER_MAP_FILE set, the server also serves each customer's own
 // storage account, to requests presenting that customer's own key (see
-// accounts/). The map is read and checked here: a map that fails stops the
-// server. Without the setting the server serves its own account alone.
+// accounts/). The map is read and checked here, before the server listens: a
+// map that fails stops the server. Without the setting the server serves its
+// own account alone.
 const customerSettings = getCustomerSettings();
-const customerMode: CustomerMode | null = customerSettings ? startCustomerMode(customerSettings) : null;
+const customerMode: CustomerMode | null = customerSettings ? await startCustomerMode(customerSettings) : null;
 const customerKeys = customerMode ? customerMode.registry : null;
 
 // -- Express application ------------------------------------------------------

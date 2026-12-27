@@ -115,12 +115,13 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     env, "CUSTOMER_VAULT_TIMEOUT_MS", CUSTOMER_SETTING_DEFAULTS.vaultTimeoutMs, 100, 300_000,
   );
   // Secrets are read again on the tick that still leaves one reload interval
-  // and one vault timeout before they expire, so a read always lands in time.
-  // A cache no longer than that would have every customer read on every tick.
-  if (secretCacheSeconds * 1000 <= reloadSeconds * 1000 + vaultTimeoutMs) {
+  // and two vault timeouts before they expire (one for a read in progress to
+  // free its place, one for the read), so a read always lands in time. A cache
+  // no longer than that would have every customer read on every tick.
+  if (secretCacheSeconds * 1000 <= reloadSeconds * 1000 + 2 * vaultTimeoutMs) {
     throw new CustomerSettingError(
       "CUSTOMER_SECRET_CACHE_SECONDS",
-      "longer than CUSTOMER_MAP_RELOAD_SECONDS plus CUSTOMER_VAULT_TIMEOUT_MS, so secrets are read again before they expire",
+      "longer than CUSTOMER_MAP_RELOAD_SECONDS plus twice CUSTOMER_VAULT_TIMEOUT_MS, so secrets are read again before they expire",
     );
   }
 
