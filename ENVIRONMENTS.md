@@ -92,8 +92,8 @@ azd env new mcp-storage-dev
 azd env set AZURE_SUBSCRIPTION_ID "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 azd env set AZURE_LOCATION "uksouth"
 
-# Set required secrets
-azd env set MCP_API_KEY "dev-api-key-change-me"
+# Set required secrets: a random key of 32 bytes (256 bits)
+azd env set MCP_API_KEY "$(openssl rand -base64 32)"
 ```
 
 ### Step 3 — Create the `test` environment
@@ -106,8 +106,8 @@ azd env new mcp-storage-test
 azd env set AZURE_SUBSCRIPTION_ID "ffffffff-1111-2222-3333-444444444444"
 azd env set AZURE_LOCATION "northeurope"
 
-# Set different secrets for test
-azd env set MCP_API_KEY "test-api-key-change-me"
+# Set different secrets for test: another random key of 32 bytes
+azd env set MCP_API_KEY "$(openssl rand -base64 32)"
 ```
 
 ### Step 4 — Deploy to dev
@@ -256,15 +256,15 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `AZURE_ENV_NAME` | Yes | `azd env new` | Environment name (used as prefix for all resource names) |
 | `AZURE_SUBSCRIPTION_ID` | Yes | `azd init` or `azd env set` | Target Azure subscription |
 | `AZURE_LOCATION` | Yes | `azd init` or `azd env set` | Azure region (e.g. `uksouth`, `northeurope`) |
-| `MCP_API_KEY` | **Yes** | `azd env set` | API key for client authentication |
+| `MCP_API_KEY` | **Yes** | `azd env set` | API key for client authentication. Generate 32 random bytes (256 bits); see the README's "Post-quantum review". |
 | `AZURE_STORAGE_ACCOUNT_NAME` | No | `azd env set` | Existing storage account name (BYOSA) |
 | `AZURE_STORAGE_ACCOUNT_KEY` | No | `azd env set` | Existing storage account key (BYOSA) |
 | `CORS_ENABLED` | No | `azd env set` | Enable CORS (`true`/`false`, default: `true`) |
 | `TLS_CERT_FILE` | No | `azd env set` | Path to PEM TLS certificate. Enables HTTPS when set with `TLS_KEY_FILE`. |
 | `TLS_KEY_FILE` | No | `azd env set` | Path to PEM TLS private key. Must be set with `TLS_CERT_FILE`. |
-| `TLS_MIN_VERSION` | No | `azd env set` | Minimum TLS version: `TLSv1.2` or `TLSv1.3` (default). |
+| `TLS_MIN_VERSION` | No | `azd env set` | Minimum TLS version: `TLSv1.2` or `TLSv1.3` (default). Keep `TLSv1.3`: TLS 1.2 cannot carry hybrid post-quantum key exchange. |
 | `TRUST_PROXY_HOPS` | No | `azd env set` | Trusted proxy hops. Default: `0` with TLS, `1` without. Set `2` for CDN + Container Apps. |
-| `OTEL_SCRUB_HMAC_KEY` | No | `azd env set` | HMAC key for resource name correlation in telemetry (replaces names with deterministic hashes). |
+| `OTEL_SCRUB_HMAC_KEY` | No | `azd env set` | HMAC key for resource name correlation in telemetry (replaces names with deterministic hashes). Use a key of 32 random bytes. |
 | `KD_CUSTOMER_MAP_FILE` | No | Container settings | The customer map file; set it to serve several customers, each from its own account. Unset (default): the server serves its own account alone. |
 | `KD_CUSTOMER_STORAGE_PREFIX` | No | Container settings | Prefix of each customer's storage account name (default `kdc`). |
 | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). |
@@ -274,7 +274,7 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `CUSTOMER_VAULT_TIMEOUT_MS` | No | Container settings | The longest one Key Vault read may take (default `10000`). |
 | `CUSTOMER_VAULT_CONCURRENCY` | No | Container settings | How many customers' vaults are read at once (default `4`). |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | No | Container settings | The secret in each customer's vault holding its account key (default `storage-account-key`). |
-| `CUSTOMER_API_KEY_MIN_LENGTH` | No | Container settings | The shortest key a customer may present (default `32`). |
+| `CUSTOMER_API_KEY_MIN_LENGTH` | No | Container settings | The shortest key a customer may present (default `32`). Checks length only: issue keys of 32 random bytes. |
 | `AZURE_CLIENT_ID` | No | Container settings | Client id of the server's user-assigned managed identity, for reading customers' vaults. |
 | `AZURE_CONTAINER_REGISTRY_ENDPOINT` | — | Bicep output | Auto-populated after `azd provision` |
 | `mcpEndpoint` | — | Bicep output | Auto-populated after `azd provision` |

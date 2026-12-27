@@ -140,7 +140,7 @@ mcp-azure-storage/
 │   ├── session-attributes.test.ts # Session attribute extraction tests
 │   ├── vault-span-filter.test.ts  # Key Vault requests get no telemetry span
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
-│   ├── tls-server.test.ts         # TLS termination and certificate hot-reload
+│   ├── tls-server.test.ts         # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
 │   ├── helpers/
 │   │   ├── customer-fixtures.ts   # Synthetic customers, maps and an in-memory vault
@@ -210,6 +210,9 @@ mcp-azure-storage/
 ├── .dockerignore                  # Excludes .env, docs, infra from image
 ├── azure.yaml                     # Azure Developer CLI project definition
 ├── ENVIRONMENTS.md                # Multi-environment deployment guide (dev, test, prod)
+├── CHANGELOG.md                   # Version history (Keep a Changelog)
+├── release-notes/                 # Release notes, one file per version
+├── THIRD-PARTY-LICENSES.md        # Licences of the libraries used
 ├── .azure.env.example             # Template for azd deployment environment variables
 ├── .env.example                   # Template for local environment variables
 ├── .gitignore                     # Ignores .env, dist, node_modules, docs
@@ -1052,17 +1055,21 @@ azd stores environment variables in `.azure/<env-name>/.env`. Some are set autom
 azd env set MCP_API_KEY "your-strong-secret-key-here"
 ```
 
-Or generate a random key:
+Or generate a random key of 32 bytes (256 bits; see [Post-quantum review](#post-quantum-review)):
 
 **macOS / Linux:**
 ```bash
-azd env set MCP_API_KEY "$(openssl rand -base64 24)"
+azd env set MCP_API_KEY "$(openssl rand -base64 32)"
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell 5.1 or 7):**
 ```powershell
-azd env set MCP_API_KEY ([Convert]::ToBase64String((1..24 | ForEach-Object { Get-Random -Max 256 }) -as [byte[]]))
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+azd env set MCP_API_KEY ([Convert]::ToBase64String($bytes))
 ```
+
+Do not use `Get-Random` for a key: Microsoft's documentation says it "doesn't ensure cryptographically secure randomness".
 
 **Optional — use an existing Storage Account (BYOSA):**
 
@@ -1340,7 +1347,7 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `PORT` | No | `3000` | Server listen port |
-| `MCP_API_KEY` | **Yes** | — | API key for client authentication |
+| `MCP_API_KEY` | **Yes** | — | API key for client authentication. Generate 32 random bytes (256 bits), for example `openssl rand -base64 32`. |
 | `AZURE_STORAGE_ACCOUNT_NAME` | **Yes** | — | Azure Storage account name |
 | `AZURE_STORAGE_ACCOUNT_KEY` | **Yes** | — | Azure Storage account key |
 | `CORS_ENABLED` | No | `true` | Enable CORS headers for browser-based clients (MCP Inspector, web chat). Set `false` in production if only non-browser clients connect. |
@@ -1356,7 +1363,7 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `TRUST_PROXY_HOPS` | No | `0` (TLS) / `1` (no TLS) | Number of trusted reverse proxy hops for X-Forwarded-For resolution. Default is `0` when TLS is served directly (no proxy in front), `1` when behind a reverse proxy. Set `2` if behind both a CDN and Container Apps. |
 | `TLS_CERT_FILE` | No | *(unset)* | Path to a PEM-encoded TLS certificate file. When set together with `TLS_KEY_FILE`, the server starts HTTPS directly instead of plain HTTP. Supports certificate hot-reload (SIGHUP or file-watch). |
 | `TLS_KEY_FILE` | No | *(unset)* | Path to a PEM-encoded TLS private key file. Must be set together with `TLS_CERT_FILE`. |
-| `TLS_MIN_VERSION` | No | `TLSv1.3` | Minimum TLS protocol version. Accepts `TLSv1.2` or `TLSv1.3`. |
+| `TLS_MIN_VERSION` | No | `TLSv1.3` | Minimum TLS protocol version. Accepts `TLSv1.2` or `TLSv1.3`. Keep `TLSv1.3`: TLS 1.2 cannot carry hybrid post-quantum key exchange (see [Post-quantum review](#post-quantum-review)). |
 | `MAX_SESSIONS` | No | `100` | Maximum concurrent stateful MCP sessions (returns 503 when full) |
 | `SESSION_RETRY_AFTER_SECONDS` | No | `30` | Retry hint (seconds) returned in 503 session-capacity errors |
 | `SSE_KEEPALIVE_INTERVAL_MS` | No | `30000` | Interval (ms) between SSE keepalive heartbeats. Prevents Azure reverse proxy from killing idle SSE connections (~240s timeout). |
@@ -1377,7 +1384,7 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `OTEL_TRACES_SAMPLER_ARG` | *(per preset)* | Trace sampling ratio (`0.0` to `1.0`). Overrides the preset value. |
 | `OTEL_METRICS_EXPORT_INTERVAL_MS` | *(per preset)* | Metrics export interval in milliseconds. Overrides the preset value. |
 | `OTEL_SCRUB_PII` | `true` | Enable PII scrubbing on outbound spans. When `true`, blob paths, file names, SAS tokens, and query strings are stripped from telemetry. Set `false` to see full URLs in traces (not recommended for production). |
-| `OTEL_SCRUB_HMAC_KEY` | *(unset)* | When set, resource names (container, queue, table, share) in scrubbed telemetry are replaced with a deterministic 16-character HMAC hex digest. This preserves correlation across spans without revealing the actual names to the telemetry backend. Use any string as the key. |
+| `OTEL_SCRUB_HMAC_KEY` | *(unset)* | When set, resource names (container, queue, table, share) in scrubbed telemetry are replaced with a deterministic 16-character HMAC hex digest. This preserves correlation across spans without revealing the actual names to the telemetry backend. Use a key of 32 random bytes. |
 | `ENABLE_OTEL` | `false` | Bicep parameter to deploy the OTel Collector sidecar and Application Insights. |
 
 > **Note:** The Azure deployment uses `minReplicas: 1` to keep at least one replica always running, ensuring consistent response times and no cold-start connection drops. The Container App auto-scales up to 5 replicas under load (HTTP concurrency threshold: 20 requests). If you want to reduce costs in a non-production environment, you can set `minReplicas: 0` in [`infra/main.bicep`](infra/main.bicep:342), but be aware that scale-to-zero causes 10-30 second cold starts that may time out HTTP clients like Postman.
@@ -1397,7 +1404,7 @@ Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#s
 | `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
 | `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once, across the whole server. |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
-| `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. |
+| `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. This checks length only: issue each customer's key from a cryptographic random source, 32 bytes (256 bits). |
 | `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. (It is also read by the Azure SDK for the server's own account when `AZURE_USE_MANAGED_IDENTITY=true`, as before.) |
 
 ### Connection Stability (Azure Container Apps)
@@ -1430,6 +1437,54 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **Secrets in Bicep** -- storage keys and API keys are injected as Container App secrets via `@secure()` parameters
 - **Connection string handling** -- Application Insights connection string is stored as a Container Apps secret and redacted from script output
 - **`.env` gitignored** -- credentials never enter version control
+
+### Post-quantum review
+
+Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSSL 3.5.9. Every fact below comes from the vendor's own documentation, read on Dec 27, 2026 (see [Sources](#post-quantum-review-sources)), or from a measurement made that day and labelled as one. Review it again when Microsoft publishes the roadmap update it promises for late January 2027 [S12], and when the server moves to a new Node.js major.
+
+**What a quantum computer would change.** A large enough quantum computer running Shor's algorithm would break the asymmetric cryptography behind RSA and elliptic curves, which TLS uses for key exchange and for certificates and signatures [S1]. Grover's algorithm only speeds up brute-force search; NIST expects AES-256 to "still be safe for a very long time", and ranks a brute-force collision search on SHA-256 as harder than a key search on AES-192 [S17]. So 256-bit symmetric keys, HMAC-SHA256 and SHA-256 stay sound. Microsoft describes two threats [S1]: traffic recorded now and decrypted once key exchange can be broken ("harvest now, decrypt later"), which hybrid key exchange (a classical group and ML-KEM together, such as `X25519MLKEM768`) prevents; and signatures forged in real time, which needs post-quantum certificates and signing keys.
+
+**Where the server uses cryptography**
+
+| Where | What it relies on | Effect of a quantum computer | In whose control | What to do |
+|-------|-------------------|------------------------------|------------------|------------|
+| Clients to the server, when it serves TLS itself (`TLS_CERT_FILE`, `TLS_KEY_FILE`) | TLS 1.3 as the minimum by default (`TLS_MIN_VERSION`). Key exchange left to Node's default, `ecdhCurve: 'auto'` [S2], under which OpenSSL 3.5 offers and prefers `X25519MLKEM768` [S3]. The certificate's RSA or ECDSA key proves the server's identity. | A client that offers the hybrid group agrees it, so recorded traffic stays protected; a test in [`tls-server.test.ts`](tests/tls-server.test.ts) checks this. A client offering only classical groups, and any TLS 1.2 connection, gets classical key exchange [S1]. A real-time forger could still impersonate the server through its certificate. | The server (version, groups); the certificate's issuer (key type) | Keep `TLS_MIN_VERSION=TLSv1.3`, the default: TLS 1.2 cannot carry post-quantum key exchange [S1]. Never pin classical groups. Move to a post-quantum certificate once certificate authorities and clients support one. |
+| Clients to Azure Container Apps ingress (the Bicep deployment) | TLS 1.2 or 1.3, terminated by the platform [S4]. The container then receives plain HTTP from the ingress (`transport: 'http'` in [`infra/main.bicep`](infra/main.bicep)). | Container Apps ingress is not among the services Microsoft lists with hybrid key exchange [S1]. | Microsoft | Nothing in the server. For hybrid key exchange on the client-facing hop now, put Azure Front Door in front of the app (hybrid by default) [S1], or let the container serve TLS itself. |
+| The server to Azure Storage, Key Vault and Microsoft Entra ID | Node's TLS client with its default groups, which offer `X25519MLKEM768` first [S3]. Azure Storage accepts TLS 1.2 and 1.3 and cannot yet require 1.3 [S5]; Key Vault accepts TLS 1.2 and 1.3 [S6]. | Measured on Dec 27, 2026 from Node 26.12.1: handshakes with `login.microsoftonline.com`, `management.azure.com` and a public Blob Storage endpoint agreed TLS 1.3 with classical groups (`secp384r1` or `secp521r1`), not the hybrid group. Key Vault was not measured. Data, bearer tokens and the secrets read from Key Vault (customers' storage account keys and API keys) therefore cross these hops with classical key exchange today. | Microsoft: the server already offers the hybrid group | Nothing to change: the server agrees hybrid key exchange as soon as each endpoint offers it. Until then, rotate long-lived secrets (storage account keys, customers' keys) on a schedule, which limits what recorded traffic could reveal later. |
+| Signed links (SAS) and Shared Key requests to Azure Storage | HMAC-SHA256 over the request or link, keyed with the 512-bit storage account key [S7] [S8] [S9]. The key itself is never sent, only the signature [S8]. | Sound (symmetric). | Microsoft (algorithm); the server (expiry) | Nothing. Keep `SAS_MAX_EXPIRY_MINUTES` short: a link still travels over the TLS hops above. |
+| Microsoft Entra ID and managed identity tokens | Tokens signed by Entra ID with RS256 (RSA) [S10]. The server fetches them from the platform's local identity endpoint [S11] and presents them; it never signs or checks one. | A large quantum computer could forge RS256 tokens. | Microsoft, which now targets hybrid cryptography in critical products by the end of 2027 [S12] | Nothing in the server. |
+| Key Vault | Secrets encrypted at rest under a key hierarchy protected by FIPS-validated modules [S13]. Key Vault offers RSA, EC and AES keys, no post-quantum key type; Microsoft calls 256-bit AES keys quantum-resistant [S14]. | At rest: Microsoft's. In transit: the row above. | Microsoft | Nothing in the server. |
+| API keys (`MCP_API_KEY`, customers' keys) | Compared as SHA-256 digests in constant time. Only a digest of each customer's key is held, in memory; none is stored or logged. | Guessing a key happens online, against the rate limits, where Grover does not help. Anyone holding a digest could search offline; a key with 256 bits of entropy keeps that out of reach. | The operator (key strength) | Generate keys of 32 random bytes (256 bits), as the deployment examples now do. The earlier examples made 24-byte keys, and the PowerShell one used `Get-Random`, which "doesn't ensure cryptographically secure randomness" [S15]. `CUSTOMER_API_KEY_MIN_LENGTH` checks length, not randomness: issue customers' keys from a cryptographic random source, 32 bytes each. |
+| Telemetry pseudonyms (`OTEL_SCRUB_HMAC_KEY`) | HMAC-SHA256, shortened to 16 hex characters, keyed with the operator's key. | Sound if the key is strong. | The operator | Use a key of 32 random bytes. |
+| Customer map change check | SHA-256 digest of the file, used only to notice a change. | No effect. | The server | Nothing. When the map is signed (planned for a later release), sign it with ML-DSA, which `node:crypto` supports from Node.js 24.6.0 [S16], or with ML-DSA alongside a classical signature; never RSA or ECDSA alone. |
+| Anything the server signs | Nothing: the server signs nothing with RSA or ECDSA and issues no certificates or tokens. | Nothing to migrate. | The server | Keep it so. |
+
+**Findings**
+
+- Nothing in the server's control needed a code change. TLS 1.3 is the default minimum; the server sets no key exchange groups, so on Node.js 26 it offers and accepts `X25519MLKEM768` both as a server and as a client; it signs nothing with RSA or ECDSA; every symmetric use is SHA-256 or HMAC-SHA256.
+- A test now fails if a change stops the server agreeing `X25519MLKEM768` with a default client, or stops it serving a client that offers only a classical group.
+- The deployment examples now generate 256-bit keys from a cryptographic random source.
+- Microsoft's side is not hybrid yet: Microsoft documents hybrid key exchange for Azure Front Door, App Service and Functions, and Windows [S1], not for Storage, Key Vault, Entra ID or Container Apps ingress; the handshakes measured above were classical. Authentication by RSA and elliptic-curve certificates, and Entra ID's RS256 tokens, stay classical until Microsoft and certificate authorities move.
+
+<a id="post-quantum-review-sources"></a>**Sources** (each read on Dec 27, 2026; "updated" is the date the page shows)
+
+- [S1] Microsoft Learn, [Implement TLS 1.3 with hybrid post-quantum key exchange](https://learn.microsoft.com/en-us/security/saf/foundations/tls-1-3), updated Dec 18, 2026
+- [S2] Node.js v26 documentation, [TLS](https://nodejs.org/docs/latest-v26.x/api/tls.html): `ecdhCurve`, `tls.DEFAULT_ECDH_CURVE` (`'auto'`), `tls.DEFAULT_MIN_VERSION`
+- [S3] OpenSSL, [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/): "The default TLS supported groups list has been changed to include and prefer hybrid PQC KEM groups"; Node.js 26 releases bundle OpenSSL 3.5 ([release index](https://nodejs.org/dist/index.json))
+- [S4] Microsoft Learn, [Ingress in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), updated Dec 1, 2026
+- [S5] Microsoft Learn, [Enforce a minimum required version of TLS for Azure Storage](https://learn.microsoft.com/en-us/azure/storage/common/transport-layer-security-configure-minimum-version), updated Oct 26, 2026
+- [S6] Microsoft Learn, [Secure your Azure Key Vault](https://learn.microsoft.com/en-us/azure/key-vault/general/secure-key-vault), updated Oct 6, 2026
+- [S7] Microsoft Learn, [Create a service SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas)
+- [S8] Microsoft Learn, [Authorize with Shared Key](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-shared-key), updated Dec 17, 2026
+- [S9] Microsoft Learn, [Manage storage account access keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage), updated Aug 15, 2026: "two 512-bit storage account access keys"
+- [S10] Microsoft Learn, [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens), updated Dec 17, 2026
+- [S11] Microsoft Learn, [Managed identities in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity)
+- [S12] Microsoft Trust Center, [AI-accelerated cryptographic risk](https://www.microsoft.com/en-us/trust-center/security/ai-accelerated-cryptographic-risk) (no date shown)
+- [S13] Microsoft Learn, [About Azure Key Vault secrets](https://learn.microsoft.com/en-us/azure/key-vault/secrets/about-secrets)
+- [S14] Microsoft Learn, [About keys](https://learn.microsoft.com/en-us/azure/key-vault/keys/about-keys), updated Nov 17, 2026
+- [S15] Microsoft Learn, [Get-Random](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-random), updated Jun 16, 2026
+- [S16] Node.js v26 documentation, [Crypto](https://nodejs.org/docs/latest-v26.x/api/crypto.html): "Add support for ML-DSA keys" in v24.6.0, "Add support for ML-KEM keys" in v24.7.0
+- [S17] NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs)
 
 ---
 
@@ -1588,7 +1643,7 @@ tests/
 ├── server-customer-map.test.ts    # Real server with a customer map (start-up, refusals, output)
 ├── session-attributes.test.ts     # Session attribute extraction tests
 ├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
-├── tls-server.test.ts             # TLS termination and certificate hot-reload
+├── tls-server.test.ts             # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
 ├── accounts/                      # Customer map: names, settings, map, vault reads, registry
 │   └── account-isolation.test.ts  # Each key reaches its own account alone (all tools, resources, SAS, upload)
