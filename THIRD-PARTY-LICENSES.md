@@ -3,7 +3,7 @@
 This document lists the open-source libraries used by **mcp-azure-storage**,
 together with their resolved versions and licence identifiers.
 
-> **Generated:** 2026-11-09
+> **Generated:** 2026-11-09 (updated 2026-12-27 for `@azure/keyvault-secrets`)
 > **Project licence:** Apache-2.0 (see [LICENSE](LICENSE))
 
 ---
@@ -12,7 +12,7 @@ together with their resolved versions and licence identifiers.
 
 | Licence | Count | Packages |
 |---------|------:|----------|
-| MIT | 17 | Azure SDKs, MCP SDK, Express, Helmet, cors, busboy, dotenv (note: BSD-2), express-rate-limit, Zod, dev tooling |
+| MIT | 18 | Azure SDKs (including Key Vault Secrets), MCP SDK, Express, Helmet, cors, busboy, dotenv (note: BSD-2), express-rate-limit, Zod, dev tooling |
 | Apache-2.0 | 11 | OpenTelemetry family, TypeScript |
 | BSD-2-Clause | 1 | dotenv |
 
@@ -26,7 +26,8 @@ Apache-2.0 licence.
 | Package | Version | Licence | Repository |
 |---------|---------|---------|------------|
 | `@azure/data-tables` | 13.3.2 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/tables/data-tables) |
-| `@azure/identity` | 4.14.0 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/identity/identity) |
+| `@azure/identity` | 4.14.1 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/identity/identity) |
+| `@azure/keyvault-secrets` | 4.12.0 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/keyvault/keyvault-secrets) |
 | `@azure/storage-blob` | 12.34.0 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/storage/storage-blob) |
 | `@azure/storage-file-share` | 12.33.0 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/storage/storage-file-share) |
 | `@azure/storage-queue` | 12.32.0 | MIT | [github.com/Azure/azure-sdk-for-js](https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/storage/storage-queue) |

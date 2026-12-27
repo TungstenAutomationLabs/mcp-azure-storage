@@ -14,6 +14,7 @@ Deploys to **Azure Container Apps** with automatic HTTPS, user-assigned managed 
 - **URL-based upload** — `blob-upload-from-url` tool fetches files server-side (no base64 through LLM context)
 - **Dual-mode transport** — stateful sessions for MCP clients + stateless one-shot for HTTP testing
 - **API key authentication** with constant-time comparison (X-API-Key header or Bearer token)
+- **Several customers from one server** (optional) -- with a customer map, each customer's own key opens that customer's own storage account alone, its secrets read from its own Key Vault; adding a customer needs no deploy (see [Serving several customers](#serving-several-customers-customer-map))
 - **Rate limiting** — per-endpoint budgets with API-key-aware identity; configurable window and max requests
 - **Security headers** via Helmet
 - **Session TTL** — automatic cleanup of idle sessions (30 min)
@@ -72,12 +73,23 @@ Deploys to **Azure Container Apps** with automatic HTTPS, user-assigned managed 
 ```
 mcp-azure-storage/
 ├── src/
-│   ├── server.ts                  # Express app, MCP transport, session management
-│   ├── config.ts                  # Storage config from env vars (singleton)
+│   ├── server.ts                  # Express app: middleware, rate limits, routes, startup, shutdown
+│   ├── mcp-server.ts              # Per-request MCP server for the request's account + POST /mcp handler
+│   ├── upload-route.ts            # POST /upload streaming route (for the request's account)
+│   ├── config.ts                  # Storage config from env vars (singleton), per-account helpers
 │   ├── instrumentation.cjs        # OpenTelemetry SDK bootstrap (loaded via --require before app starts)
 │   ├── session-attributes.cjs     # Extracts mcp-session-id header for OTel trace correlation
+│   ├── accounts/                  # Several customers' accounts (customer map, optional)
+│   │   ├── request-account.ts     # The account a request is served against, chosen by its key
+│   │   ├── customer-settings.ts   # Customer map settings and their defaults
+│   │   ├── customer-account-name.ts # A customer's storage account name, derived from its id
+│   │   ├── customer-map.ts        # Customer map check (the fields the server reads)
+│   │   ├── customer-map-file.ts   # Map file reading and reload on change
+│   │   ├── customer-registry.ts   # Customers' secrets, expiry, key matching, refusals
+│   │   ├── customer-mode.ts       # Start-up wiring for the customer map
+│   │   └── vault-secrets.ts       # Key Vault reads with the server's managed identity
 │   ├── middleware/
-│   │   └── api-key.ts             # API key auth (X-API-Key / Bearer)
+│   │   └── api-key.ts             # API key auth (X-API-Key / Bearer); chooses the request's account
 │   ├── tools/
 │   │   ├── blob-tools.ts          # 14 tools -- container + blob CRUD, head, set-tier, SAS, metadata, batch delete, URL upload
 │   │   ├── queue-tools.ts         #  8 tools -- queue CRUD + message operations + lease renewal
@@ -85,6 +97,7 @@ mcp-azure-storage/
 │   │   ├── fileshare-tools.ts     #  8 tools -- share/directory/file operations
 │   │   └── utility-tools.ts       #  8 tools -- base64, SAS refresh, MIME lookup, upload info, store-info
 │   ├── utils/
+│   │   ├── concurrency.ts         # Bounded concurrency for independent async jobs
 │   │   ├── content-disposition.ts # RFC 6266/8187 Content-Disposition header builder for SAS URLs
 │   │   ├── credentials.ts         # Constant-time API key comparison (SHA-256 + timingSafeEqual)
 │   │   ├── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
@@ -123,16 +136,27 @@ mcp-azure-storage/
 │   ├── config.test.ts             # Config module tests
 │   ├── instrumentation.test.ts    # OTel instrumentation bootstrap tests
 │   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
+│   ├── server-customer-map.test.ts # Real server with a customer map (start-up, refusals, no secrets in output)
 │   ├── session-attributes.test.ts # Session attribute extraction tests
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
 │   ├── tls-server.test.ts         # TLS termination and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
 │   ├── helpers/
+│   │   ├── customer-fixtures.ts   # Synthetic customers, maps and an in-memory vault
 │   │   ├── mcp-test-harness.ts    # Stateless MCP endpoint + SSE-aware helpers
 │   │   ├── server-process.ts      # Child-process server launcher for security tests
 │   │   └── tls-cert-helper.ts     # Self-signed certificate generator for TLS tests
+│   ├── accounts/
+│   │   ├── account-isolation.test.ts    # Every tool, resource, SAS and upload reaches the key's own account alone
+│   │   ├── customer-account-name.test.ts # Account name rule
+│   │   ├── customer-map.test.ts         # Map check and refusals
+│   │   ├── customer-map-file.test.ts    # Map file reading and reload
+│   │   ├── customer-registry.test.ts    # Secrets, expiry, removal, freezing, failed reads, repeated keys
+│   │   ├── customer-settings.test.ts    # Settings and defaults
+│   │   └── vault-secrets.test.ts        # Key Vault reader (identity, time limit, bounded failures)
 │   ├── middleware/
 │   │   ├── api-key.test.ts        # API key auth tests (503/401/403/pass-through)
+│   │   ├── api-key-customers.test.ts # API key auth with a customer map (account choice, 401)
 │   │   ├── disabled-tools.test.ts # Disabled-tool gating tests
 │   │   └── rate-limit.test.ts     # Rate limiting tests
 │   ├── tools/
@@ -164,6 +188,7 @@ mcp-azure-storage/
 │   └── integration/
 │       ├── blob-integration.test.ts               # Azurite blob CRUD smoke test
 │       ├── queue-integration.test.ts              # Azurite queue CRUD smoke test
+│       ├── routes-integration.test.ts             # Azurite: the /mcp and /upload routes as mounted
 │       ├── table-integration.test.ts              # Azurite table CRUD smoke test
 │       ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
 │       └── upload-integration.test.ts             # Streaming upload integration tests
@@ -432,7 +457,7 @@ The `store-info` tool returns a read-only snapshot of the server's runtime confi
 | `sas.protocol` | SAS protocol: `"https"` or `"https,http"` (env: `SAS_PROTOCOL`). |
 | `disabledTools` | Canonical (lowercase) list of tools disabled via `DISABLED_TOOLS`. |
 | `auth.mode` | Authentication mode: `"shared_key"`, `"managed_identity"`, or `"dual"`. |
-| `auth.accountName` | Azure Storage account name. |
+| `auth.accountName` | The storage account the presented key opens: the server's own account (`AZURE_STORAGE_ACCOUNT_NAME`), or with a customer map, the presenting customer's own account. |
 | `endpoints.blobServiceUrl` | Base URL for blob service operations (respects Azurite overrides). |
 | `capabilities.versions` | `null` (unknown); `true`/`false` if blob versioning support is detected. |
 | `capabilities.archiveTier` | `null` (unknown); `true`/`false` if Archive tier operations are permitted. |
@@ -576,6 +601,71 @@ Use `blob-get-container-sas` to generate a write-enabled SAS URL, then upload di
 ```
 
 Then upload directly to Azure Blob Storage using the SAS token from the response — no size limits from the MCP server.
+
+---
+
+## Serving several customers (customer map)
+
+By default the server serves one storage account with one key. With `KD_CUSTOMER_MAP_FILE` set, one server also serves every customer named in a **customer map file**, each from its **own storage account**, with its secrets kept in its **own Key Vault**. Shared processing, separate data: a customer is added, frozen or removed by changing the map, with no deploy. Without the setting nothing below applies and the server behaves exactly as before (v1.5.1).
+
+### Which account a request reaches
+
+The key a request presents decides its account, and nothing else can:
+
+| Key presented | Account served | Notes |
+|---|---|---|
+| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Holds the server's own work queue. Unchanged. |
+| A customer's own key | That customer's own account alone | Every tool, resource, signed link (SAS), queue call and `POST /upload`. |
+| Any other key | None: HTTP 401 | Also a customer that is frozen, removed, or whose secrets cannot be read. |
+
+`store-info` (`auth.accountName`) answers the account the presented key opens, so a client can check it is talking to the right account before it calls anything else. Each customer has its own rate-limit budget.
+
+### The customer map
+
+A JSON file, usually a mounted volume. The server reads these fields of each customer and ignores the rest:
+
+```json
+{
+  "version": 1,
+  "serial": 7,
+  "customers": [
+    {
+      "id": "t_01jfz8a7k3m9q2w4e6r8t0y2u4",
+      "state": "active",
+      "vault": "https://<customer-vault-name>.vault.azure.net",
+      "secrets": { "storageServerKey": "mcp-api-key" }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The customer's id: `t_` and 26 lower-case letters and digits. Its storage account name is derived from it: `KD_CUSTOMER_STORAGE_PREFIX`, then the id's last (24 - prefix length) characters (with `kdc`, the example above is `kdc8a7k3m9q2w4e6r8t0y2u4`). |
+| `state` | `active` or `frozen`. A frozen customer is not served. |
+| `vault` | The customer's own Key Vault. No two customers may share one. |
+| `secrets.storageServerKey` | The name of the secret in that vault holding the customer's own key to this server. A customer without it has no storage and is not served. |
+
+The map is checked whole: one wrong entry refuses the whole map. At start-up a map that fails, or a file that cannot be read, stops the server. It is then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`; a changed map is applied at once (a customer removed or frozen stops being served in the same step), while a changed map that fails its check leaves the last good map in force and is logged once. The map is not signed yet; a signature check, with its public key as a setting, comes in a later release, so for now protect the file as you protect the server's own settings.
+
+### Each customer's secrets
+
+From each customer's own vault the server reads two secrets with its **managed identity** (`AZURE_CLIENT_ID` for a user-assigned identity, otherwise the system-assigned one; no other credential source is tried):
+
+- the secret the map names in `secrets.storageServerKey`: the customer's own key to this server;
+- `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` (default `storage-account-key`): the customer's storage account key.
+
+Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key.
+
+The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the reload tick before they expire, and never used past it; only a SHA-256 digest of each customer's key is held in memory. So:
+
+- a key rotated in a vault is taken within `CUSTOMER_SECRET_CACHE_SECONDS` (the old key stops working then too);
+- to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS`);
+- a read that fails refuses that customer once what was read before expires, and is retried on every tick. It never falls back to any other account.
+
+**Refusals**, each logged once with the customer's id and a reason code: `secret_missing`, `forbidden`, `throttled`, `timeout`, `empty_secret`, `vault_error`, `weak_key` (shorter than `CUSTOMER_API_KEY_MIN_LENGTH`), `invalid_account_key` (not base64), and `duplicate_key`: no two keys may be equal, so a customer whose key equals another customer's, or the server's own key, is refused and the key opens neither customer.
+
+Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map file's location or its content.
 
 ---
 
@@ -1291,6 +1381,24 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 
 > **Note:** The Azure deployment uses `minReplicas: 1` to keep at least one replica always running, ensuring consistent response times and no cold-start connection drops. The Container App auto-scales up to 5 replicas under load (HTTP concurrency threshold: 20 requests). If you want to reduce costs in a non-production environment, you can set `minReplicas: 0` in [`infra/main.bicep`](infra/main.bicep:342), but be aware that scale-to-zero causes 10-30 second cold starts that may time out HTTP clients like Postman.
 
+### Several customers (customer map)
+
+Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#serving-several-customers-customer-map)). A value that breaks its rule stops the server at start-up, naming the setting and never the value.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KD_CUSTOMER_MAP_FILE` | *(unset: off)* | The customer map file. Set it to serve each customer in the map from its own account. |
+| `KD_CUSTOMER_STORAGE_PREFIX` | `kdc` | Prefix of each customer's storage account name (1 to 8 lower-case letters and digits). |
+| `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. |
+| `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map file read (1 MiB). |
+| `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often the map is checked for a change and due secrets are read again. |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS`. |
+| `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
+| `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once. |
+| `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
+| `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. |
+| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. |
+
 ### Connection Stability (Azure Container Apps)
 
 The deployment includes three mechanisms to ensure reliable connections:
@@ -1308,6 +1416,7 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **Fail-closed authentication** -- the server returns 503 if `MCP_API_KEY` is not set in the environment; no requests are processed until a key is configured
 - **API key authentication** -- accepts `X-API-Key` header or `Authorization: Bearer` token; validated with `crypto.timingSafeEqual` for constant-time comparison to prevent timing attacks
 - **No query-param auth** -- API keys are only accepted via headers (not URLs that leak to logs)
+- **One key, one account** -- authentication chooses the request's storage account from the presented key and passes it to every tool, resource, signed link and upload; with a customer map, a customer's own key opens that customer's account alone and a key that opens no account gets 401. Customers' secrets are read from their own vaults with the server's managed identity, cached with an expiry, and only a digest of each customer's key is held
 - **Disabled tools** -- the `DISABLED_TOOLS` env var restricts tool access at runtime; disabled tools are omitted from `tools/list` and return structured `"forbidden"` errors (with `data.reason: "disabled_tool"`) when invoked via `tools/call`
 - **SSRF protection** -- `blob-upload-from-url` validates URLs before fetching: blocks loopback, link-local (Azure IMDS 169.254.169.254), private RFC 1918 ranges, non-HTTP schemes, and open redirects (`redirect: "error"`)
 - **Streaming uploads** -- `POST /upload` streams directly to Azure Blob Storage via busboy + `uploadStream` (no temp files, no full-file buffering). Capped at `MAX_UPLOAD_BYTES` (default 5 GiB); oversized files return 413 with `code: "too_large"`. Rate-limited by the same per-identity limiter as `/mcp`
@@ -1373,7 +1482,7 @@ npm run test:watch
 npm run test:coverage
 ```
 
-**Test coverage:** Config, API key middleware, rate limiting, disabled-tool gating, structured errors, all 43 tools across 5 modules, all 12 resources across 4 modules, format utility (JSON/HTML/MD), OTel instrumentation bootstrap, session attribute extraction, multipart upload endpoint, OTel logger dual-output, TLS termination, PII scrubbing, and metrics utilities.
+**Test coverage:** Config, the customer map (account names, settings, map check and reload, Key Vault reads, secret expiry, refusals, and the isolation of each key's account across every tool, resource, signed link and upload), API key middleware, rate limiting, disabled-tool gating, structured errors, all 43 tools across 5 modules, all 12 resources across 4 modules, format utility (JSON/HTML/MD), OTel instrumentation bootstrap, session attribute extraction, multipart upload endpoint, OTel logger dual-output, TLS termination, PII scrubbing, and metrics utilities.
 
 ### Integration Tests (Azurite)
 
@@ -1468,18 +1577,23 @@ The script downloads the Veracode pipeline scanner JAR on first run (cached in `
 tests/
 ├── setup.ts                       # Test env bootstrap (dummy credentials)
 ├── helpers/
+│   ├── customer-fixtures.ts       # Synthetic customers, maps and an in-memory vault
 │   ├── mcp-test-harness.ts        # createTestApp(), mcpPost(), SSE parsers
 │   ├── server-process.ts          # Child-process server launcher for security tests
 │   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
 ├── config.test.ts                 # getStorageConfig singleton + env vars
 ├── instrumentation.test.ts        # OTel instrumentation bootstrap tests
 ├── server-security.test.ts        # CWE-312/798 regression (banner, rate-limit, auth)
+├── server-customer-map.test.ts    # Real server with a customer map (start-up, refusals, output)
 ├── session-attributes.test.ts     # Session attribute extraction tests
 ├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
 ├── tls-server.test.ts             # TLS termination and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
+├── accounts/                      # Customer map: names, settings, map, vault reads, registry
+│   └── account-isolation.test.ts  # Each key reaches its own account alone (all tools, resources, SAS, upload)
 ├── middleware/
 │   ├── api-key.test.ts            # Auth middleware (503/401/403/pass-through)
+│   ├── api-key-customers.test.ts  # Auth middleware with a customer map (account choice, 401)
 │   ├── disabled-tools.test.ts     # Disabled-tool gating tests
 │   └── rate-limit.test.ts         # Rate limiting tests
 ├── tools/                         # vi.mock Azure SDKs -> test via MCP endpoint
@@ -1489,7 +1603,7 @@ tests/
 │   ├── fileshare-tools.test.ts
 │   ├── utility-tools.test.ts
 │   └── structured-errors.test.ts  # Error mapping, SAS sanitisation, MCP integration
-├── resources/                     # vi.hoisted + vi.mock for module-scope clients
+├── resources/                     # vi.hoisted + vi.mock for the SDK clients
 │   ├── blob-resources.test.ts
 │   ├── queue-resources.test.ts
 │   ├── table-resources.test.ts
@@ -1511,6 +1625,7 @@ tests/
 └── integration/                   # Real CRUD against Azurite (gated by TEST_INTEGRATION)
     ├── blob-integration.test.ts               # Blob CRUD + head + set-tier + versioned reads
     ├── queue-integration.test.ts              # Queue CRUD + update-message + renew-lease
+    ├── routes-integration.test.ts             # The /mcp and /upload routes as mounted (no map)
     ├── table-integration.test.ts              # Table CRUD smoke test
     ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
     └── upload-integration.test.ts             # Streaming upload via POST /upload (large tests gated)

@@ -13,6 +13,7 @@ This project uses the [Azure Developer CLI (`azd`)](https://learn.microsoft.com/
 - [Deploy to a Specific Environment](#deploy-to-a-specific-environment)
 - [Using Different Azure Subscriptions](#using-different-azure-subscriptions)
 - [Bring Your Own Storage Account (BYOSA) per Environment](#bring-your-own-storage-account-byosa-per-environment)
+- [Serving Several Customers from One Environment](#serving-several-customers-from-one-environment)
 - [Environment Variable Reference](#environment-variable-reference)
 - [Convenience Scripts](#convenience-scripts)
 - [Viewing and Comparing Environments](#viewing-and-comparing-environments)
@@ -231,6 +232,21 @@ Leave both `AZURE_STORAGE_ACCOUNT_NAME` and `AZURE_STORAGE_ACCOUNT_KEY` **unset*
 
 ---
 
+## Serving Several Customers from One Environment
+
+One deployment can serve many customers, each from its own storage account, instead of one deployment per customer: set `KD_CUSTOMER_MAP_FILE` to a customer map file and each customer's own key opens that customer's account alone (the README's [Serving several customers](README.md#serving-several-customers-customer-map) section has the details). Adding, freezing or removing a customer is a change to the map, with no deploy.
+
+The bundled `infra/main.bicep` does not set this up: it deploys a server for one account. A deployment that serves several customers provides, in its own infrastructure:
+
+1. **The map file**, mounted into the container (for example from a secret volume), and `KD_CUSTOMER_MAP_FILE` set to its path. The server reloads it when it changes.
+2. **The server's managed identity** with read (`get`) on exactly two secrets in each customer's own Key Vault: the customer's key to the server (the name the map gives in `secrets.storageServerKey`) and its storage account key (`storage-account-key`, or `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET`). Set `AZURE_CLIENT_ID` to the identity's client id when it is user-assigned.
+3. **Each customer's storage account**, named by the rule the map's ids follow: `KD_CUSTOMER_STORAGE_PREFIX` (default `kdc`), then the end of the customer's id.
+4. **The server's own account and key** (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `MCP_API_KEY`) as for any deployment; that account holds the server's own work queue.
+
+Different environments (dev, test, prod) each have their own map, vaults and accounts; nothing is shared between them.
+
+---
+
 ## Environment Variable Reference
 
 Each environment's `.azure/<env-name>/.env` file can contain:
@@ -249,6 +265,17 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `TLS_MIN_VERSION` | No | `azd env set` | Minimum TLS version: `TLSv1.2` or `TLSv1.3` (default). |
 | `TRUST_PROXY_HOPS` | No | `azd env set` | Trusted proxy hops. Default: `0` with TLS, `1` without. Set `2` for CDN + Container Apps. |
 | `OTEL_SCRUB_HMAC_KEY` | No | `azd env set` | HMAC key for resource name correlation in telemetry (replaces names with deterministic hashes). |
+| `KD_CUSTOMER_MAP_FILE` | No | Container settings | The customer map file; set it to serve several customers, each from its own account. Unset (default): the server serves its own account alone. |
+| `KD_CUSTOMER_STORAGE_PREFIX` | No | Container settings | Prefix of each customer's storage account name (default `kdc`). |
+| `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). |
+| `CUSTOMER_MAP_MAX_BYTES` | No | Container settings | The largest map file read (default `1048576`). |
+| `CUSTOMER_MAP_RELOAD_SECONDS` | No | Container settings | How often the map is checked for a change (default `30`). |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`). |
+| `CUSTOMER_VAULT_TIMEOUT_MS` | No | Container settings | The longest one Key Vault read may take (default `10000`). |
+| `CUSTOMER_VAULT_CONCURRENCY` | No | Container settings | How many customers' vaults are read at once (default `4`). |
+| `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | No | Container settings | The secret in each customer's vault holding its account key (default `storage-account-key`). |
+| `CUSTOMER_API_KEY_MIN_LENGTH` | No | Container settings | The shortest key a customer may present (default `32`). |
+| `AZURE_CLIENT_ID` | No | Container settings | Client id of the server's user-assigned managed identity, for reading customers' vaults. |
 | `AZURE_CONTAINER_REGISTRY_ENDPOINT` | — | Bicep output | Auto-populated after `azd provision` |
 | `mcpEndpoint` | — | Bicep output | Auto-populated after `azd provision` |
 | `storageAccountName` | — | Bicep output | Auto-populated after `azd provision` |

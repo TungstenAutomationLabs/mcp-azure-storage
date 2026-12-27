@@ -26,7 +26,7 @@ import {
   SASProtocol,
 } from "@azure/storage-blob";
 import {
-  getStorageConfig,
+  type StorageConfig,
   getSharedKeyCredential,
   resolveSasExpiry,
   getSasProtocol,
@@ -43,10 +43,12 @@ import { buildContentDisposition } from "../utils/content-disposition.js";
  *
  * These tools are stateless helpers — they don't maintain any persistent
  * client connections (SAS generation uses short-lived credential objects).
+ *
+ * @param server - The MCP server to register on.
+ * @param config - The request's storage account: signed links and
+ *   `store-info` are for this account alone.
  */
-export function registerUtilityTools(server: McpServer): void {
-  const config = getStorageConfig();
-
+export function registerUtilityTools(server: McpServer, config: StorageConfig): void {
   // ── BASE64 CONVERSION ────────────────────────────────────────────────────
   // These tools bridge the gap between human-readable text and the base64
   // format required by blob-create, blob-read, fileshare-upload, etc.
@@ -135,7 +137,7 @@ export function registerUtilityTools(server: McpServer): void {
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential();
+      const credential = getSharedKeyCredential(config);
       const protocol = getSasProtocol();
 
       // Build optional Content-Disposition override for the SAS rscd parameter
@@ -158,7 +160,7 @@ export function registerUtilityTools(server: McpServer): void {
         credential
       ).toString();
 
-      const baseUrl = getBlobServiceBaseUrl();
+      const baseUrl = getBlobServiceBaseUrl(config);
       const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
 
       return formatResponse({
@@ -197,7 +199,7 @@ export function registerUtilityTools(server: McpServer): void {
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential();
+      const credential = getSharedKeyCredential(config);
       const protocol = getSasProtocol();
       const sasToken = generateBlobSASQueryParameters(
         {
@@ -210,7 +212,7 @@ export function registerUtilityTools(server: McpServer): void {
         credential
       ).toString();
 
-      const baseUrl = getBlobServiceBaseUrl();
+      const baseUrl = getBlobServiceBaseUrl(config);
       const connectionString = `DefaultEndpointsProtocol=https;BlobEndpoint=${baseUrl};SharedAccessSignature=${sasToken}`;
 
       return formatResponse({
@@ -341,23 +343,24 @@ export function registerUtilityTools(server: McpServer): void {
       format: formatSchema,
     },
     async ({ format }) => {
-      const cfg = getStorageConfig();
+      // `config` is the request's account: with a customer map, the account
+      // the presented key opens (a customer's own), else the server's own.
 
       // ── Limits (from env or defaults) ──
       const maxUploadBytes = toPositiveInt(process.env.MAX_UPLOAD_BYTES, 5368709120);
       const maxJsonBodyBytes = toPositiveInt(process.env.MAX_JSON_BODY_BYTES, 52428800);
-      const sasMaxExpiryMinutes = cfg.sasMaxExpiryMinutes;
+      const sasMaxExpiryMinutes = config.sasMaxExpiryMinutes;
 
       // ── SAS protocol (normalized) ──
-      const protocol: "https" | "https,http" = cfg.sasProtocol;
+      const protocol: "https" | "https,http" = config.sasProtocol;
 
       // ── Disabled tools (canonical lower-case, deduplicated) ──
       const disabledSet = parseDisabledTools(process.env.DISABLED_TOOLS);
       const disabledTools = [...disabledSet].sort();
 
       // ── Auth mode detection ──
-      const hasKey = cfg.accountKey.length > 0;
-      const usesMI = cfg.useManagedIdentity;
+      const hasKey = config.accountKey.length > 0;
+      const usesMI = config.useManagedIdentity;
       let authMode: "managed_identity" | "shared_key" | "dual";
       if (hasKey && usesMI) {
         authMode = "dual";
@@ -370,7 +373,7 @@ export function registerUtilityTools(server: McpServer): void {
       // ── Blob service URL ──
       // Shown without query, fragment or user-info: a SAS token or
       // credentials in AZURE_BLOB_SERVICE_URL must not reach MCP clients.
-      const blobServiceUrl = describeEndpoint(getBlobServiceBaseUrl());
+      const blobServiceUrl = describeEndpoint(getBlobServiceBaseUrl(config));
 
       return formatResponse(
         {
@@ -386,7 +389,7 @@ export function registerUtilityTools(server: McpServer): void {
           disabledTools,
           auth: {
             mode: authMode,
-            accountName: cfg.accountName,
+            accountName: config.accountName,
           },
           endpoints: {
             blobServiceUrl,

@@ -5,7 +5,11 @@
  * the configured credential is always counted against its client address.
  */
 
-import { AUTHENTICATED_CLIENT_BUCKET, getRateLimitKey } from "../../src/utils/rate-limit-key.js";
+import {
+  AUTHENTICATED_CLIENT_BUCKET,
+  CUSTOMER_CLIENT_BUCKET_PREFIX,
+  getRateLimitKey,
+} from "../../src/utils/rate-limit-key.js";
 import { credentialMatches, presentedCredential } from "../../src/utils/credentials.js";
 
 const CONFIGURED = "synthetic-configured-key-0123456789";
@@ -100,5 +104,34 @@ describe("getRateLimitKey", () => {
     } finally {
       process.env.MCP_API_KEY = saved;
     }
+  });
+});
+
+describe("getRateLimitKey with a customer map", () => {
+  const CUSTOMER_KEY = "synthetic-customer-key-for-rate-limits-0001";
+  const customers = {
+    match: (presented: string) =>
+      presented === CUSTOMER_KEY
+        ? { config: {} as never, customerId: "t_01aaaaaaaaaaaaaaaaaaaaaaaa" }
+        : null,
+    resolve: async () => null,
+  };
+
+  it("counts a customer's own key in that customer's own bucket, named by its id alone", () => {
+    const id = getRateLimitKey(req({ "x-api-key": CUSTOMER_KEY }), CONFIGURED, customers);
+    expect(id).toEqual({ key: `${CUSTOMER_CLIENT_BUCKET_PREFIX}t_01aaaaaaaaaaaaaaaaaaaaaaaa`, isApiKey: true });
+    expect(id.key).not.toContain(CUSTOMER_KEY);
+  });
+
+  it("keeps the server's own key in the authenticated bucket", () => {
+    expect(getRateLimitKey(req({ "x-api-key": CONFIGURED }), CONFIGURED, customers).key).toBe(AUTHENTICATED_CLIENT_BUCKET);
+  });
+
+  it("counts a key that opens no account against the client address", () => {
+    expect(getRateLimitKey(req({ "x-api-key": "nobody" }), CONFIGURED, customers).key).toBe("ip:203.0.113.7");
+  });
+
+  it("counts a customer key against the address when there is no map", () => {
+    expect(getRateLimitKey(req({ "x-api-key": CUSTOMER_KEY }), CONFIGURED).key).toBe("ip:203.0.113.7");
   });
 });

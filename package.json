@@ -1,6 +1,6 @@
 {
   "name": "mcp-azure-storage",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "MCP server for Azure Storage -- Blob, Queue, Table, and File Share",
   "type": "module",
   "main": "dist/server.js",
@@ -40,6 +40,7 @@
   "dependencies": {
     "@azure/data-tables": "^13.3.2",
     "@azure/identity": "^4.14.1",
+    "@azure/keyvault-secrets": "^4.12.0",
     "@azure/storage-blob": "^12.31.0",
     "@azure/storage-file-share": "^12.30.0",
     "@azure/storage-queue": "^12.29.0",

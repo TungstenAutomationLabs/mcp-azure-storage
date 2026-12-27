@@ -43,17 +43,18 @@ import {
   extractToolsList,
 } from "../helpers/mcp-test-harness.js";
 import { registerQueueTools } from "../../src/tools/queue-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 import { wrapToolErrorHandler } from "../../src/utils/errors.js";
 
 function createQueueTestApp() {
-  return createTestApp((server) => registerQueueTools(server));
+  return createTestApp((server) => registerQueueTools(server, getStorageConfig()));
 }
 
 /** Create a test app WITH structured error wrapping for validation tests. */
 function createQueueTestAppWithErrors() {
   return createTestApp((server) => {
     wrapToolErrorHandler(server);
-    registerQueueTools(server);
+    registerQueueTools(server, getStorageConfig());
   });
 }
 

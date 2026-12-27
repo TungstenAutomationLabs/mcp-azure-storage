@@ -42,11 +42,11 @@ import {
   extractToolsList,
 } from "../helpers/mcp-test-harness.js";
 import { registerUtilityTools } from "../../src/tools/utility-tools.js";
-import { _resetConfigForTesting } from "../../src/config.js";
+import { _resetConfigForTesting, getStorageConfig } from "../../src/config.js";
 import { generateBlobSASQueryParameters } from "@azure/storage-blob";
 
 function createUtilTestApp() {
-  return createTestApp((server) => registerUtilityTools(server));
+  return createTestApp((server) => registerUtilityTools(server, getStorageConfig()));
 }
 
 describe("utility-tools", () => {

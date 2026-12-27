@@ -29,10 +29,10 @@ import {
   SASProtocol,
 } from "@azure/storage-blob";
 import {
-  getStorageConfig,
+  type StorageConfig,
   getCredential,
+  getServiceUrl,
   getSharedKeyCredential,
-  hasSharedKey,
   resolveSasExpiry,
   getSasProtocol,
   validateBlobPermissions,
@@ -48,10 +48,12 @@ import { buildContentDisposition } from "../utils/content-disposition.js";
  * connection pool across all tool invocations for better performance.
  * The client is created on first tool invocation (not at registration time)
  * because credential creation may be async in managed identity mode.
+ *
+ * @param server - The MCP server to register on.
+ * @param config - The request's storage account: every call, credential and
+ *   signed link of these tools is made for this account alone.
  */
-export function registerBlobTools(server: McpServer): void {
-  const config = getStorageConfig();
-
+export function registerBlobTools(server: McpServer, config: StorageConfig): void {
   // Lazy singleton — created on first tool invocation, then reused.
   // Async because getCredential() dynamically imports @azure/identity
   // in managed identity mode.
@@ -60,10 +62,8 @@ export function registerBlobTools(server: McpServer): void {
   async function getBlobServiceClient(): Promise<BlobServiceClient> {
     if (_blobServiceClient) return _blobServiceClient;
 
-    const credential = await getCredential();
-    const blobServiceUrl =
-      config.blobServiceUrl || `https://${config.accountName}.blob.core.windows.net`;
-    _blobServiceClient = new BlobServiceClient(blobServiceUrl, credential);
+    const credential = await getCredential(config);
+    _blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), credential);
     return _blobServiceClient;
   }
 
@@ -389,7 +389,7 @@ export function registerBlobTools(server: McpServer): void {
       if (returnUrl) {
         // Return a SAS URL for direct access (requires shared key)
         const { expiresOn } = resolveSasExpiry(undefined, sasExpiryHours);
-        const credential = getSharedKeyCredential();
+        const credential = getSharedKeyCredential(config);
         const protocol = getSasProtocol();
 
         // Build optional Content-Disposition override for the SAS rscd parameter
@@ -411,7 +411,7 @@ export function registerBlobTools(server: McpServer): void {
           sasValues as any,
           credential
         ).toString();
-        const baseUrl = getBlobServiceBaseUrl();
+        const baseUrl = getBlobServiceBaseUrl(config);
         const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
         return formatResponse({ url, expiresInHours: sasExpiryHours }, format, "Blob SAS URL");
       }
@@ -518,7 +518,7 @@ export function registerBlobTools(server: McpServer): void {
       const blobServiceClient = await getBlobServiceClient();
       const containerClient = blobServiceClient.getContainerClient(containerName);
       const batchClient = blobServiceClient.getBlobBatchClient();
-      const credential = await getCredential();
+      const credential = await getCredential(config);
 
       // Build full blob URLs for the batch API
       const blobUrls = blobNames.map(
@@ -691,7 +691,7 @@ export function registerBlobTools(server: McpServer): void {
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential();
+      const credential = getSharedKeyCredential(config);
       const protocol = getSasProtocol();
 
       // Build optional Content-Disposition override for the SAS rscd parameter
@@ -714,7 +714,7 @@ export function registerBlobTools(server: McpServer): void {
         credential
       ).toString();
 
-      const baseUrl = getBlobServiceBaseUrl();
+      const baseUrl = getBlobServiceBaseUrl(config);
       const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
       return formatResponse({ url, sasToken, expiresOn: expiresOn.toISOString() }, format, "Blob SAS URL");
     }
@@ -743,7 +743,7 @@ export function registerBlobTools(server: McpServer): void {
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential();
+      const credential = getSharedKeyCredential(config);
       const protocol = getSasProtocol();
       const sasToken = generateBlobSASQueryParameters(
         {
@@ -756,7 +756,7 @@ export function registerBlobTools(server: McpServer): void {
         credential
       ).toString();
 
-      const baseUrl = getBlobServiceBaseUrl();
+      const baseUrl = getBlobServiceBaseUrl(config);
       const connectionString = `DefaultEndpointsProtocol=https;BlobEndpoint=${baseUrl};SharedAccessSignature=${sasToken}`;
 
       return formatResponse({

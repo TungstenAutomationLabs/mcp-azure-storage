@@ -23,6 +23,7 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerTableTools } from "../../src/tools/table-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 import { registerTableResources } from "../../src/resources/table-resources.js";
 
 const SKIP = !process.env.TEST_INTEGRATION;
@@ -43,8 +44,8 @@ describe.skipIf(SKIP)("table-tools integration (Azurite)", () => {
     tableServiceClient = new TableServiceClient(url, credential, clientOptions);
 
     app = createTestApp((server) => {
-      registerTableTools(server);
-      registerTableResources(server);
+      registerTableTools(server, getStorageConfig());
+      registerTableResources(server, getStorageConfig());
     });
   });
 

@@ -26,24 +26,25 @@ import {
   TableClient,
   AzureNamedKeyCredential,
 } from "@azure/data-tables";
-import { getStorageConfig } from "../config.js";
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /**
  * Register all 5 Table Storage tools on the given MCP server.
  *
  * Creates a singleton TableServiceClient for management operations and
  * caches per-table TableClients for entity operations.
+ *
+ * @param server - The MCP server to register on.
+ * @param config - The request's storage account: every call of these tools
+ *   is made for this account alone.
  */
-export function registerTableTools(server: McpServer): void {
-  const config = getStorageConfig();
-
+export function registerTableTools(server: McpServer, config: StorageConfig): void {
   // Singleton credential + service client — shared across all table management calls.
   const credential = new AzureNamedKeyCredential(
     config.accountName,
     config.accountKey
   );
-  const tableServiceUrl =
-    config.tableServiceUrl || `https://${config.accountName}.table.core.windows.net`;
+  const tableServiceUrl = getServiceUrl(config, "table");
   const isInsecure = tableServiceUrl.startsWith("http://");
   const clientOptions = isInsecure ? { allowInsecureConnection: true } : {};
   const tableServiceClient = new TableServiceClient(tableServiceUrl, credential, clientOptions);

@@ -30,9 +30,10 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerQueueResources } from "../../src/resources/queue-resources.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createQueueResourceApp() {
-  return createTestApp((server) => registerQueueResources(server));
+  return createTestApp((server) => registerQueueResources(server, getStorageConfig()));
 }
 
 describe("queue-resources", () => {

@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] -- 2026-12-27
+
+### Added
+
+- **Several customers' storage accounts from one server** (optional; on only when `KD_CUSTOMER_MAP_FILE` is set) -- one server serves every customer named in a customer map file, each from its own storage account, so adding a customer needs no deploy. A request is served against the account its key opens, and nothing else can choose it: the server's own key (`MCP_API_KEY`) opens the server's own account (`AZURE_STORAGE_ACCOUNT_NAME`), which holds the server's own work queue; a customer's own key opens that customer's account alone, for every tool, resource, signed link (SAS), queue call and upload. A key that opens no account is refused with HTTP 401. `store-info` (`auth.accountName`) answers the account the presented key opens. See [`src/accounts/`](src/accounts/) and the README section "Serving several customers (customer map)".
+  - **The customer map** ([`customer-map.ts`](src/accounts/customer-map.ts), [`customer-map-file.ts`](src/accounts/customer-map-file.ts)) is read and checked whole at start-up (a map that fails stops the server), then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS` and applied when it changes. A customer removed from the map, frozen in it, or no longer naming its key is dropped at once. A changed map that fails its check, or a file that cannot be read, leaves the last good map in force and is logged once. No two customers may share an id or a vault. The map is unsigned for now; a signature check, with its public key as a setting, comes in a later release.
+  - **Each customer's account name** is derived from its id by the map's own rule ([`customer-account-name.ts`](src/accounts/customer-account-name.ts)): the prefix (`KD_CUSTOMER_STORAGE_PREFIX`, default `kdc`), then the id's last (24 - prefix length) characters after its `t_`.
+  - **Each customer's secrets** (its key to this server, named by the map, and its storage account key, `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET`) are read from its own Key Vault with the server's managed identity (`AZURE_CLIENT_ID`, else the system-assigned identity; no other credential source is tried) ([`vault-secrets.ts`](src/accounts/vault-secrets.ts)). They are cached for `CUSTOMER_SECRET_CACHE_SECONDS`, read again before they expire and never used past it; only a SHA-256 digest of a customer's key is held. A read that fails (missing secret, refused identity, throttling, timeout), a key shorter than `CUSTOMER_API_KEY_MIN_LENGTH` or an account key that is not base64 refuses that customer, never another account ([`customer-registry.ts`](src/accounts/customer-registry.ts)).
+  - **No two keys equal** -- a customer whose key equals another customer's, or the server's own key, is refused (`duplicate_key`): the key opens neither customer. The server's own key keeps opening the server's own account.
+  - **Rate limiting** -- a request with a customer's own key is counted in that customer's own bucket (named by its id), so one customer cannot use up another's budget or the server's own.
+  - **Logs and telemetry** carry a customer's id and bounded reason codes at most, never a key, an account key, a vault address, the map file's location or its content. The startup banner adds one line, `Customers : ENABLED (customer map, N customers; ...)`, only when a map is set.
+  - **Settings**, each with a default: `KD_CUSTOMER_MAP_FILE`, `KD_CUSTOMER_STORAGE_PREFIX` (`kdc`), `KD_CUSTOMER_MAP_MAX_CUSTOMERS` (50), `CUSTOMER_MAP_MAX_BYTES` (1048576), `CUSTOMER_MAP_RELOAD_SECONDS` (30), `CUSTOMER_SECRET_CACHE_SECONDS` (300), `CUSTOMER_VAULT_TIMEOUT_MS` (10000), `CUSTOMER_VAULT_CONCURRENCY` (4), `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` (`storage-account-key`), `CUSTOMER_API_KEY_MIN_LENGTH` (32) and `AZURE_CLIENT_ID`. A value that breaks its rule stops the server, naming the setting and never the value.
+- **`@azure/keyvault-secrets` 4.12.0** (MIT) -- reads customers' secrets; loaded only when a customer map is set. Recorded in [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md).
+- **Tests** -- unit tests for the account name rule, the settings, the map check and reload, the Key Vault reader, the registry (expiry, removal, freezing, failed reads, repeated keys, reads in flight), the middleware and the rate-limit identity; an isolation test that sends every one of the 43 tools and 12 resources, signed links and uploads through the real middleware and handlers with two customers' keys and the server's own, and checks that every client and signature is the presenting account's alone; a test of the real server process with a map whose vaults cannot be reached; and an Azurite integration test of the moved `/mcp` and `/upload` routes.
+
+### Changed
+
+- **Every tool, resource, the `/upload` route and every signed link are built for the request's account**, passed down explicitly from authentication ([`src/accounts/request-account.ts`](src/accounts/request-account.ts)); no handler reads the server's account for itself. The `register*Tools` and `register*Resources` functions take the account's configuration as a second argument, and `getCredential`, `getSharedKeyCredential`, `hasSharedKey` and `getBlobServiceBaseUrl` in [`config.ts`](src/config.ts) take it as their argument. The resource modules no longer build their SDK clients at import time; the server's own configuration is still checked at start-up, so a missing setting stops the server as before.
+- **`createMcpServer` and the POST /mcp handler moved to [`src/mcp-server.ts`](src/mcp-server.ts), and the POST /upload route to [`src/upload-route.ts`](src/upload-route.ts)**, unchanged in behaviour, so the request path can be tested as it runs (`server.ts` starts listening when imported).
+
+### Unchanged without a customer map
+
+- With `KD_CUSTOMER_MAP_FILE` unset the server behaves as v1.5.1: one account, one key, a wrong key refused with HTTP 403, the same startup banner, and none of the new settings read.
+
+### Fixed
+
+- **Integration test on OpenTelemetry v3** -- [`telemetry-scrub-integration.test.ts`](tests/integration/telemetry-scrub-integration.test.ts) built `SimpleSpanProcessor` with an exporter argument and called `TracerProvider.register()`, neither of which exists in v3; the CI integration job had failed on `main` since v1.5.0. It now passes `{ exporter }` and sets the provider through `trace.setGlobalTracerProvider()`.
+
+### Security
+
+- **npm audit** -- `hono` (a dependency of the MCP SDK) updated to 4.13.28 for GHSA-fchq-xxfc-3c5m (low). `npm audit` reports 0 vulnerabilities.
+
 ## [1.5.1] -- 2026-12-03
 
 ### Fixed

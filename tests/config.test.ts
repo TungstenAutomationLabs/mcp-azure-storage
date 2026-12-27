@@ -170,12 +170,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
 
-      const { _resetConfigForTesting, hasSharedKey } = await import(
+      const { _resetConfigForTesting, hasSharedKey, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(hasSharedKey()).toBe(true);
+      expect(hasSharedKey(getStorageConfig())).toBe(true);
     });
 
     it("returns false in managed-identity-only mode (no key)", async () => {
@@ -183,12 +183,12 @@ describe("config", () => {
       process.env.AZURE_USE_MANAGED_IDENTITY = "true";
       delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
 
-      const { _resetConfigForTesting, hasSharedKey } = await import(
+      const { _resetConfigForTesting, hasSharedKey, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(hasSharedKey()).toBe(false);
+      expect(hasSharedKey(getStorageConfig())).toBe(false);
     });
   });
 
@@ -199,12 +199,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
 
-      const { _resetConfigForTesting, getSharedKeyCredential } = await import(
+      const { _resetConfigForTesting, getSharedKeyCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = getSharedKeyCredential();
+      const cred = getSharedKeyCredential(getStorageConfig());
       expect(cred).toBeDefined();
       expect(cred.accountName).toBe("myaccount");
     });
@@ -214,12 +214,12 @@ describe("config", () => {
       process.env.AZURE_USE_MANAGED_IDENTITY = "true";
       delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
 
-      const { _resetConfigForTesting, getSharedKeyCredential } = await import(
+      const { _resetConfigForTesting, getSharedKeyCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(() => getSharedKeyCredential()).toThrow(
+      expect(() => getSharedKeyCredential(getStorageConfig())).toThrow(
         "Shared key not available"
       );
     });
@@ -233,12 +233,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
       delete process.env.AZURE_USE_MANAGED_IDENTITY;
 
-      const { _resetConfigForTesting, getCredential } = await import(
+      const { _resetConfigForTesting, getCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = await getCredential();
+      const cred = await getCredential(getStorageConfig());
       // StorageSharedKeyCredential exposes accountName
       expect((cred as any).accountName).toBe("myaccount");
     });
@@ -256,12 +256,12 @@ describe("config", () => {
         DefaultAzureCredential: mockDefaultAzureCredential,
       }));
 
-      const { _resetConfigForTesting, getCredential } = await import(
+      const { _resetConfigForTesting, getCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = await getCredential();
+      const cred = await getCredential(getStorageConfig());
       expect((cred as any)._isMockCredential).toBe(true);
       expect(mockDefaultAzureCredential).toHaveBeenCalledTimes(1);
 

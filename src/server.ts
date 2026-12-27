@@ -11,8 +11,10 @@
  *
  * Security layers applied (in order):
  *  1. Helmet -- sets security-related HTTP headers
- *  2. API key auth -- validates X-API-Key or Bearer token
- *  3. Rate limiter -- per-identity request throttling (API-key hash or IP)
+ *  2. Rate limiter -- per-identity request throttling (server key, customer, or IP)
+ *  3. API key auth -- validates X-API-Key or Bearer token and chooses the
+ *     request's storage account (the server's own, or with a customer map
+ *     the presenting customer's own account alone)
  *
  * @see {@link https://modelcontextprotocol.io/} MCP specification
  */
@@ -24,32 +26,16 @@ import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
-import Busboy from "busboy";
-import { PassThrough } from "stream";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import {
-  BlobServiceClient,
-  ContainerSASPermissions,
-  generateBlobSASQueryParameters,
-  SASProtocol,
-} from "@azure/storage-blob";
-import { apiKeyAuth } from "./middleware/api-key.js";
-import { getStorageConfig, getCredential, getSharedKeyCredential, hasSharedKey } from "./config.js";
-import { wrapToolErrorHandler } from "./utils/errors.js";
-import { registerBlobTools } from "./tools/blob-tools.js";
-import { registerTableTools } from "./tools/table-tools.js";
-import { registerQueueTools } from "./tools/queue-tools.js";
-import { registerFileShareTools } from "./tools/fileshare-tools.js";
-import { registerUtilityTools } from "./tools/utility-tools.js";
-import { registerBlobResources } from "./resources/blob-resources.js";
-import { registerFileShareResources } from "./resources/fileshare-resources.js";
-import { registerQueueResources } from "./resources/queue-resources.js";
-import { registerTableResources } from "./resources/table-resources.js";
-import { parseDisabledTools, buildDisabledToolError, splitDisabledTools } from "./utils/disabled-tools.js";
+import { createApiKeyAuth } from "./middleware/api-key.js";
+import { getStorageConfig } from "./config.js";
+import { getCustomerSettings } from "./accounts/customer-settings.js";
+import { startCustomerMode, type CustomerMode } from "./accounts/customer-mode.js";
+import { createMcpPostHandler } from "./mcp-server.js";
+import { createUploadHandler, createUploadSizeGuard } from "./upload-route.js";
+import { parseDisabledTools, splitDisabledTools } from "./utils/disabled-tools.js";
 import { buildStartupBanner, toSafeInteger } from "./utils/startup-banner.js";
 import { getRateLimitKey } from "./utils/rate-limit-key.js";
-import { info, warn, error as logError, debug } from "./utils/otel-logger.js";
+import { warn, error as logError } from "./utils/otel-logger.js";
 import {
   getTlsConfig,
   createTlsOptions,
@@ -57,13 +43,7 @@ import {
   type TlsConfig,
   type CertificateWatcher,
 } from "./utils/tls.js";
-import {
-  recordRequest,
-  recordError,
-  recordStaleSession,
-  recordServerStart,
-  sanitiseToolName,
-} from "./utils/metrics.js";
+import { recordServerStart } from "./utils/metrics.js";
 
 // Read version from package.json to avoid hardcoded version strings.
 const _require = createRequire(import.meta.url);
@@ -71,6 +51,11 @@ const APP_VERSION: string = _require("../package.json").version;
 
 // Re-export for backward compatibility (tests, external consumers)
 export { parseDisabledTools, buildDisabledToolError } from "./utils/disabled-tools.js";
+
+// -- Storage configuration (fail fast) ------------------------------------------
+// The server's own account must be configured before anything else: a missing
+// AZURE_STORAGE_ACCOUNT_NAME or credential stops the server here.
+getStorageConfig();
 
 // -- Disabled tools -----------------------------------------------------------
 // DISABLED_TOOLS env var: comma-separated tool names (case-insensitive) to
@@ -84,6 +69,15 @@ export const disabledToolNames = parseDisabledTools(process.env.DISABLED_TOOLS);
 // Returns null for plain HTTP mode (no TLS_CERT_FILE / TLS_KEY_FILE set).
 // Throws if only one of the pair is set, or if TLS_MIN_VERSION is invalid.
 const tlsConfig: TlsConfig | null = getTlsConfig();
+
+// -- Customer map (optional) ----------------------------------------------------
+// With KD_CUSTOMER_MAP_FILE set, the server also serves each customer's own
+// storage account, to requests presenting that customer's own key (see
+// accounts/). The map is read and checked here: a map that fails stops the
+// server. Without the setting the server serves its own account alone.
+const customerSettings = getCustomerSettings();
+const customerMode: CustomerMode | null = customerSettings ? startCustomerMode(customerSettings) : null;
+const customerKeys = customerMode ? customerMode.registry : null;
 
 // -- Express application ------------------------------------------------------
 const app = express();
@@ -161,7 +155,7 @@ const mcpLimiter = rateLimit({
   max: RATE_LIMIT_MCP_MAX,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => getRateLimitKey(req).key,
+  keyGenerator: (req: Request) => getRateLimitKey(req, process.env.MCP_API_KEY, customerKeys).key,
   handler: (req: Request, res: Response) => {
     const retryAfterSeconds = RATE_LIMIT_WINDOW_SECONDS;
     res.set("Retry-After", String(retryAfterSeconds));
@@ -183,7 +177,7 @@ const uploadLimiter = rateLimit({
   max: RATE_LIMIT_UPLOAD_MAX,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => getRateLimitKey(req).key,
+  keyGenerator: (req: Request) => getRateLimitKey(req, process.env.MCP_API_KEY, customerKeys).key,
   handler: (_req: Request, res: Response) => {
     const retryAfterSeconds = RATE_LIMIT_WINDOW_SECONDS;
     res.set("Retry-After", String(retryAfterSeconds));
@@ -231,71 +225,6 @@ app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
   // Pass other errors through
   next(err);
 });
-
-// -- MCP server factory -------------------------------------------------------
-
-/**
- * Create a fresh MCP server instance with all tools and resources.
- *
- * A new instance is created for each incoming request (stateless mode).
- * Tool and resource registrations read the shared singleton StorageConfig
- * and SDK clients from their respective modules, so this is lightweight.
- *
- * When DISABLED_TOOLS is configured, disabled tool names are silently
- * skipped during registration. The `disabledToolNames` set is used by
- * the pre-dispatch guard in the POST /mcp handler to reject calls to
- * disabled tools with a structured forbidden error.
- *
- * @returns A fully-configured McpServer ready to connect to a transport.
- */
-export function createMcpServer(): McpServer {
-  const server = new McpServer({
-    name: "azure-storage-mcp",
-    version: APP_VERSION,
-  });
-
-  // -- Structured error wrapper -----------------------------------------------
-  // Patches server.tool() so every handler is wrapped in try/catch.
-  // On error the wrapper converts the exception to a StructuredError JSON
-  // payload and re-throws, so the MCP SDK returns isError: true with the
-  // JSON string as the text content. Must be called before tool registration.
-  wrapToolErrorHandler(server);
-
-  // -- Disabled-tool gating layer ---------------------------------------------
-  // If DISABLED_TOOLS is configured, wrap server.tool() a second time
-  // (after the error wrapper) to silently skip registration for any tool
-  // whose name appears in the disabled set. This means disabled tools are
-  // never registered, so they don't appear in tools/list and can't be
-  // invoked through the MCP SDK path. The pre-dispatch guard in the POST
-  // /mcp handler provides a belt-and-suspenders safeguard.
-  if (disabledToolNames.size > 0) {
-    const origTool = server.tool.bind(server);
-    (server as any).tool = function gatedTool(...args: unknown[]) {
-      // The first argument is always the tool name (string).
-      const toolName = args[0];
-      if (typeof toolName === "string" && disabledToolNames.has(toolName.toLowerCase())) {
-        // Skip registration entirely -- tool will not appear in tools/list
-        return;
-      }
-      return (origTool as Function).apply(server, args);
-    };
-  }
-
-  // -- Tools -- actions that read or mutate storage --
-  registerBlobTools(server);
-  registerTableTools(server);
-  registerQueueTools(server);
-  registerFileShareTools(server);
-  registerUtilityTools(server);
-
-  // -- Resources (12 total) -- read-only, URI-addressable data --
-  registerBlobResources(server);
-  registerFileShareResources(server);
-  registerQueueResources(server);
-  registerTableResources(server);
-
-  return server;
-}
 
 // -- Startup validation: warn on unknown disabled tool names ------------------
 // Uses a static list of all registered tool names (maintained alongside tool
@@ -375,89 +304,18 @@ function validateDisabledToolNames(): void {
 // The limiter runs BEFORE auth so that every request is counted, including
 // ones with a missing or wrong key: those are counted per client address,
 // which throttles key guessing. A request with the configured key is counted
-// in the authenticated bucket (utils/rate-limit-key.ts). Then all /mcp routes
-// require a valid API key (middleware/api-key.ts).
+// in the authenticated bucket, and one with a customer's own key in that
+// customer's bucket (utils/rate-limit-key.ts). Then all /mcp routes require a
+// valid API key, which also chooses the request's account (middleware/api-key.ts).
+const apiKeyAuth = createApiKeyAuth({ customers: customerKeys });
 app.use("/mcp", mcpLimiter);
 app.use("/mcp", apiKeyAuth);
 
 // =============================================================================
-// POST /mcp -- Main MCP request handler (fully stateless)
-//
-// Every request creates a fresh McpServer + StreamableHTTPServerTransport,
-// processes the JSON-RPC message, and disposes the server. No session state
-// survives across requests or replicas.
-//
-// If a client sends an Mcp-Session-Id header (e.g. from a previous stateful
-// deployment), it is ignored gracefully -- the request is processed normally
-// without returning a 404.
+// POST /mcp -- Main MCP request handler (fully stateless), in mcp-server.ts.
+// Every request gets a fresh McpServer registered for the request's account.
 // =============================================================================
-app.post("/mcp", async (req: Request, res: Response) => {
-  // -- Gracefully ignore stale session IDs from clients --
-  const sessionId = req.headers["mcp-session-id"] as string | undefined;
-  if (sessionId) {
-    warn("Stale session ID received (stateless mode)", {
-      sessionIdPrefix: sessionId.substring(0, 8),
-      replica: process.env.CONTAINER_APP_REPLICA_NAME || "local",
-    });
-    recordStaleSession();
-  }
-
-  // -- Extract JSON-RPC method and tool name for metrics --
-  const body = req.body;
-  const method: string = body?.method || "unknown";
-  const toolName: string | undefined =
-    method === "tools/call" ? sanitiseToolName(body?.params?.name) : undefined;
-
-  // Record the request metric (bounded labels only)
-  recordRequest(method, toolName);
-
-  // -- Pre-dispatch guard: reject calls to disabled tools --
-  // Check before processing so disabled tools are rejected consistently.
-  // Only applies to tools/call requests.
-  if (disabledToolNames.size > 0) {
-    const isToolCall = body?.method === "tools/call";
-    if (isToolCall) {
-      const targetTool = body?.params?.name;
-      if (typeof targetTool === "string" && disabledToolNames.has(targetTool.toLowerCase())) {
-        const forbidden = buildDisabledToolError(targetTool);
-        res.status(403).json({
-          jsonrpc: "2.0",
-          id: body?.id ?? null,
-          error: {
-            code: -32603,
-            message: forbidden.error,
-            data: forbidden.data,
-          },
-        });
-        return;
-      }
-    }
-  }
-
-  // -- Stateless request: create a fresh server per request --
-  const mcpServer = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, // stateless -- no session ID in responses
-  });
-
-  try {
-    await mcpServer.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Internal error";
-    logError("MCP request error", { error: message });
-    recordError(method);
-    if (!res.headersSent) {
-      res.status(500).json({
-        jsonrpc: "2.0",
-        error: { code: -32603, message },
-      });
-    }
-  } finally {
-    // Clean up one-shot resources to prevent connection/memory leaks
-    try { await mcpServer.close(); } catch { /* ignore */ }
-  }
-});
+app.post("/mcp", createMcpPostHandler({ version: APP_VERSION, disabledToolNames }));
 
 // =============================================================================
 // GET /mcp -- Not supported in stateless mode
@@ -510,477 +368,17 @@ app.get("/health", (_req: Request, res: Response) => {
 });
 
 // =============================================================================
-// POST /upload -- Direct file upload via multipart form-data (streaming)
-//
-// This REST endpoint bypasses the MCP JSON-RPC transport entirely, allowing
-// any HTTP client (curl, Python, browser, CI/CD) to upload files directly
-// to Azure Blob Storage without base64 encoding.
-//
-// The file is streamed directly from the HTTP request to Azure Blob Storage
-// via busboy + BlockBlobClient.uploadStream. No temp files, no full-file
-// buffering in memory. This keeps RSS bounded even for multi-GB uploads.
-//
-// If Content-Length exceeds MAX_UPLOAD_BYTES, the request is rejected
-// early with a 413 response that includes a pre-signed write SAS URL so
-// the caller can upload directly to Azure Storage, bypassing this server.
-//
-// Usage:
-//   curl -X POST https://<host>/upload \
-//     -H "X-API-Key: <key>" \
-//     -F "file=@./report.pdf" \
-//     -F "containerName=my-container" \
-//     -F "blobName=reports/2024/report.pdf"
-//
-// Security: Protected by the same API key middleware as /mcp.
+// POST /upload -- Direct file upload via multipart form-data (streaming), in
+// upload-route.ts. Protected by the same API key middleware as /mcp, and made
+// for the request's account alone.
 // =============================================================================
-
-// -- Singleton BlobServiceClient for /upload ----------------------------------
-// Reuses the same HTTP connection pool across all upload requests, matching
-// the pattern in blob-tools.ts. Lazy-initialised on first use to avoid
-// crashing at import time if env vars are not yet set.
-let _uploadBlobServiceClient: BlobServiceClient | null = null;
-
-async function getUploadBlobServiceClient(): Promise<BlobServiceClient> {
-  if (_uploadBlobServiceClient) return _uploadBlobServiceClient;
-
-  const config = getStorageConfig();
-  const credential = await getCredential();
-  const blobServiceUrl = config.blobServiceUrl || `https://${config.accountName}.blob.core.windows.net`;
-  _uploadBlobServiceClient = new BlobServiceClient(blobServiceUrl, credential);
-  return _uploadBlobServiceClient;
-}
-
-/**
- * Content-Length pre-check middleware.
- *
- * If the Content-Length header indicates a file larger than the configured
- * limit, reject immediately with 413 and a helpful JSON body. For requests
- * that include a containerName and blobName in the query string, we include
- * a pre-signed write SAS URL so the caller can upload directly to Azure
- * Storage instead.
- *
- * This fires BEFORE busboy starts consuming the request body, so the
- * connection is closed cleanly -- no partial reads, no hung streams.
- */
-function uploadSizeGuard(req: Request, res: Response, next: NextFunction): void {
-  const contentLength = parseInt(req.headers["content-length"] || "0", 10);
-
-  if (contentLength > MAX_UPLOAD_BYTES) {
-    // Best-effort: generate a write SAS URL if we can parse enough from the request
-    // to know the container. Query params are available before body parsing.
-    let directUploadUrl: string | undefined;
-    const containerName = req.query.containerName as string | undefined;
-    const blobName = req.query.blobName as string | undefined;
-
-    if (containerName && blobName && hasSharedKey()) {
-      try {
-        const config = getStorageConfig();
-        const credential = getSharedKeyCredential();
-        const expiresOn = new Date();
-        expiresOn.setHours(expiresOn.getHours() + 1);
-
-        const sasToken = generateBlobSASQueryParameters(
-          {
-            containerName,
-            permissions: ContainerSASPermissions.parse("rwl"),
-            startsOn: new Date(),
-            expiresOn,
-            protocol: SASProtocol.HttpsAndHttp,
-          },
-          credential
-        ).toString();
-
-        directUploadUrl = `https://${config.accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`;
-      } catch {
-        // Config not available or no shared key -- skip the SAS URL
-      }
-    }
-
-    res.status(413).json({
-      code: "too_large",
-      error: "File too large",
-      maxBytes: MAX_UPLOAD_BYTES,
-      suggestion: "Reduce file size or split into parts",
-      ...(directUploadUrl && {
-        directUploadUrl,
-        directUploadMethod: "PUT",
-        directUploadHeaders: { "x-ms-blob-type": "BlockBlob" },
-        expiresInHours: 1,
-      }),
-    });
-    return;
-  }
-
-  next();
-}
-
-/**
- * Streaming upload handler using busboy.
- *
- * Parses multipart/form-data on the fly. The file field ("file") is piped
- * through a metered PassThrough that enforces MAX_UPLOAD_BYTES at the stream
- * level, then directly to Azure Blob Storage via BlockBlobClient.uploadStream.
- *
- * Because uploadStream commits the blob only after ALL blocks are uploaded
- * (via commitBlockList), aborting the stream mid-upload means the final
- * commit never happens and no partial blob is visible.
- *
- * Form fields (containerName, blobName, metadata) may arrive before or after
- * the file -- busboy emits them in order, so we collect fields as they arrive
- * and start the Azure upload only once the file stream begins. Field
- * validation happens after busboy's "close" event when all parts have been
- * received.
- */
-app.post("/upload", uploadLimiter, apiKeyAuth, uploadSizeGuard, (req: Request, res: Response) => {
-  // Guard: Content-Type must be multipart/form-data
-  const ct = req.headers["content-type"] || "";
-  if (!ct.includes("multipart/form-data")) {
-    res.status(400).json({ error: "Expected Content-Type: multipart/form-data" });
-    return;
-  }
-
-  // -- State for collecting form parts --
-  const fields: Record<string, string> = {};
-  let fileReceived = false;
-  let fileName = "";
-  let mimeType = "application/octet-stream";
-  let bytesReceived = 0;
-  let limitExceeded = false;
-  let responded = false;    // guard against double-response
-  let uploadPromise: Promise<void> | null = null;
-  let filePassThrough: PassThrough | null = null;
-  let uploadError: Error | null = null; // captured upload rejection (see .catch below)
-
-  // -- Constants for Azure upload --
-  const UPLOAD_BUFFER_SIZE = 4 * 1024 * 1024; // 4 MiB per block
-  const MAX_BUFFERS = 4;                       // bounded concurrency
-
-  const bb = Busboy({
-    headers: req.headers as Record<string, string>,
-    limits: {
-      fileSize: MAX_UPLOAD_BYTES,
-      files: 1,        // accept exactly one file field
-    },
-  });
-
-  // -- Field handler -- collect containerName, blobName, metadata --
-  bb.on("field", (name: string, value: string) => {
-    fields[name] = value;
-  });
-
-  // -- File handler -- stream to Azure via PassThrough --
-  bb.on("file", (name: string, stream, info) => {
-    if (name !== "file") {
-      // Drain unexpected file fields
-      stream.resume();
-      return;
-    }
-
-    fileReceived = true;
-    fileName = info.filename;
-    mimeType = info.mimeType || "application/octet-stream";
-
-    // Guard: containerName must be available before the file part arrives.
-    // If the file part is sent before the required fields, the upload promise
-    // would return early without consuming filePassThrough, causing busboy to
-    // stall on back-pressure and the request to hang forever.
-    if (!fields.containerName) {
-      // Drain the incoming file stream to prevent back-pressure hang
-      stream.resume();
-      if (!res.headersSent) {
-        responded = true;
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          error: "invalid_field_order",
-          message: "containerName and blobName fields must appear before the file part in the multipart form",
-        }));
-      }
-      return;
-    }
-
-    // Metered PassThrough -- counts bytes and enforces limit
-    filePassThrough = new PassThrough();
-    // Attach an error handler to prevent unhandled 'error' events from
-    // crashing the process when destroy(err) is called (e.g. client abort,
-    // too_large, missing_field). The actual error is handled by the upload
-    // promise's catch block.
-    filePassThrough.on("error", (err) => {
-      debug(`Upload stream error: ${err.message}`);
-    });
-
-    stream.on("data", (chunk: Buffer) => {
-      bytesReceived += chunk.length;
-      if (bytesReceived > MAX_UPLOAD_BYTES && !limitExceeded) {
-        limitExceeded = true;
-        // Destroy the PassThrough to signal abort to uploadStream.
-        // This causes uploadStream to reject before committing.
-        filePassThrough!.destroy(new Error("too_large"));
-        stream.destroy();
-      }
-    });
-
-    // busboy emits 'limit' when fileSize limit is hit
-    stream.on("limit", () => {
-      if (!limitExceeded) {
-        limitExceeded = true;
-        filePassThrough!.destroy(new Error("too_large"));
-      }
-    });
-
-    // Handle errors on the busboy file sub-stream. When the request is
-    // destroyed mid-upload, pipe() does NOT propagate errors from source
-    // to destination, so we must catch them here and forward to the
-    // PassThrough to abort the Azure upload.
-    stream.on("error", (err: Error) => {
-      debug(`Busboy file stream error: ${err.message}`);
-      if (filePassThrough && !filePassThrough.destroyed) {
-        filePassThrough.destroy(err);
-      }
-    });
-
-    stream.pipe(filePassThrough);
-
-    //
-    // CRITICAL: Attach .catch() immediately to prevent an unhandled
-    // rejection if the upload rejects and bb.on("close") never fires
-    // (which happens when the client aborts and req is destroyed --
-    // busboy does not guarantee a "close" event on upstream abort).
-    // The actual error is handled either by the bb.on("close") try/catch
-    // (when close does fire) or by the req.on("close") cleanup below
-    // (when the client disconnects). The .catch() here is purely a
-    // safety net to ensure the rejection is always observed.
-    uploadPromise = (async () => {
-      const containerName = fields.containerName;
-      const blobName = fields.blobName || fileName;
-
-      if (!containerName) {
-        // Fields haven't arrived yet -- upload will be started in close handler
-        return;
-      }
-
-      const blobServiceClient = await getUploadBlobServiceClient();
-      const containerClient = blobServiceClient.getContainerClient(containerName);
-      const blockBlobClient = containerClient.getBlockBlobClient(blobName);
-
-      await blockBlobClient.uploadStream(
-        filePassThrough!,
-        UPLOAD_BUFFER_SIZE,
-        MAX_BUFFERS,
-        {
-          blobHTTPHeaders: { blobContentType: mimeType },
-        }
-      );
-    })().catch((err: unknown) => {
-      // CRITICAL: Absorb the rejection so it NEVER becomes an unhandled
-      // rejection. When the client aborts mid-upload, req is destroyed,
-      // which destroys filePassThrough, which causes uploadStream to
-      // reject. However, busboy does NOT guarantee a "close" event when
-      // its source stream is destroyed, so bb.on("close") may never
-      // fire to await this promise. Without this .catch(), the rejected
-      // promise has no observer -> Node.js exits with unhandled rejection.
-      //
-      // We store the error in uploadError so bb.on("close") (if it fires)
-      // can inspect it and respond to the client appropriately.
-      uploadError = err instanceof Error ? err : new Error(String(err));
-      const msg = uploadError.message;
-      if (msg !== "client_aborted" && msg !== "too_large" && msg !== "missing_field") {
-        logError("Upload stream error (caught safety net)", { error: msg });
-      } else {
-        debug(`Upload stream terminated: ${msg}`);
-      }
-      // Do NOT re-throw -- the promise must resolve so it is never unhandled.
-    });
-  });
-
-  // -- Close handler -- all parts received; validate and respond --
-  bb.on("close", async () => {
-    if (responded) return;
-
-    // -- Check if the stream limit was exceeded --
-    if (limitExceeded) {
-      responded = true;
-      if (!res.headersSent) {
-        res.status(413).json({
-          code: "too_large",
-          error: "File too large",
-          maxBytes: MAX_UPLOAD_BYTES,
-          suggestion: "Reduce file size or split into parts",
-        });
-      }
-      return;
-    }
-
-    // -- Validate required fields --
-    if (!fileReceived) {
-      responded = true;
-      res.status(400).json({ error: "No file provided. Send a multipart form with a 'file' field." });
-      return;
-    }
-
-    const containerName = fields.containerName;
-    if (!containerName) {
-      responded = true;
-      // Destroy the PassThrough to abort any pending upload
-      filePassThrough?.destroy(new Error("missing_field"));
-      res.status(400).json({ error: "Missing required field: containerName" });
-      return;
-    }
-
-    const blobName = fields.blobName || fileName;
-    if (!blobName) {
-      responded = true;
-      filePassThrough?.destroy(new Error("missing_field"));
-      res.status(400).json({ error: "Missing required field: blobName (or upload a file with a filename)" });
-      return;
-    }
-
-    // -- Parse optional metadata --
-    let metadata: Record<string, string> | undefined;
-    if (fields.metadata) {
-      try {
-        metadata = JSON.parse(fields.metadata);
-      } catch {
-        responded = true;
-        filePassThrough?.destroy(new Error("invalid_metadata"));
-        res.status(400).json({ error: "Invalid metadata JSON. Provide a JSON object string, e.g. '{\"author\":\"Alice\"}'" });
-        return;
-      }
-    }
-
-    try {
-      // If upload was already started (containerName was available when file arrived),
-      // just wait for it to complete. Otherwise, start it now.
-      if (uploadPromise) {
-        await uploadPromise;
-        // Check if the upload was aborted (error absorbed by .catch above)
-        if (uploadError) {
-          throw uploadError;
-        }
-        // If the upload promise resolved without actually calling uploadStream
-        // (because containerName wasn't available), we need to do it now
-        if (!fields.containerName) {
-          // This branch shouldn't normally happen -- containerName was checked above
-          throw new Error("containerName not available for upload");
-        }
-      }
-
-      // If uploadPromise was null (no file handler fired -- shouldn't happen since
-      // fileReceived is true above), or if containerName wasn't available when the
-      // file handler fired, do the upload now.
-      if (!uploadPromise || !fields.containerName) {
-        // containerName was validated above, so this is the deferred-upload path
-        const blobServiceClient = await getUploadBlobServiceClient();
-        const containerClient = blobServiceClient.getContainerClient(containerName);
-        const blockBlobClient = containerClient.getBlockBlobClient(blobName);
-
-        await blockBlobClient.uploadStream(
-          filePassThrough!,
-          UPLOAD_BUFFER_SIZE,
-          MAX_BUFFERS,
-          {
-            blobHTTPHeaders: { blobContentType: mimeType },
-          }
-        );
-      }
-
-      // -- Set metadata (separate call, after blob is committed) --
-      if (metadata && Object.keys(metadata).length > 0) {
-        const blobServiceClient = await getUploadBlobServiceClient();
-        const containerClient = blobServiceClient.getContainerClient(containerName);
-        const blockBlobClient = containerClient.getBlockBlobClient(blobName);
-        await blockBlobClient.setMetadata(metadata);
-      }
-
-      responded = true;
-      res.status(200).json({
-        success: true,
-        blobName,
-        containerName,
-        contentType: mimeType,
-        size: bytesReceived,
-        metadataSet: metadata ? Object.keys(metadata).length : 0,
-      });
-    } catch (error: unknown) {
-      if (responded) return;
-      responded = true;
-      const message = error instanceof Error ? error.message : "Upload failed";
-
-      // Check if client aborted -- no point responding to a dead connection
-      if (message === "client_aborted") {
-        debug("Upload aborted by client (bb.close path)");
-        return;
-      }
-
-      // Check if this was a limit error from our metered stream
-      if (message === "too_large") {
-        if (!res.headersSent) {
-          res.status(413).json({
-            code: "too_large",
-            error: "File too large",
-            maxBytes: MAX_UPLOAD_BYTES,
-            suggestion: "Reduce file size or split into parts",
-          });
-        }
-        return;
-      }
-
-      logError("Upload error", { error: message });
-      if (!res.headersSent) {
-        const isTimeout = message.includes("timeout") || message.includes("ETIMEDOUT");
-        const status = isTimeout ? 504 : 500;
-        res.status(status).json({
-          error: message,
-          suggestion: status === 504
-            ? "The upload timed out. For large files, use a write SAS URL to upload directly to Azure Blob Storage."
-            : "Upload failed. Check server logs for details.",
-        });
-      }
-    }
-  });
-
-  // -- Error handler -- busboy parse errors --
-  bb.on("error", (err: Error) => {
-    if (responded) return;
-    responded = true;
-    filePassThrough?.destroy(err);
-    logError("Busboy parse error", { error: err.message });
-    if (!res.headersSent) {
-      res.status(400).json({ error: `Multipart parse error: ${err.message}` });
-    }
-  });
-
-  // -- Request error handler --
-  // When the underlying TCP socket errors (ECONNRESET, EPIPE during client
-  // abort), Node.js emits an 'error' event on req. Without a listener,
-  // this becomes an uncaught exception that crashes the process.
-  req.on("error", (err: Error) => {
-    debug(`Upload request stream error: ${err.message}`);
-    if (filePassThrough && !filePassThrough.destroyed) {
-      filePassThrough.destroy(new Error("client_aborted"));
-    }
-  });
-
-  // -- Client abort -- destroy streams to stop processing --
-  // Since Node.js 16, `close` fires when the request body has been fully
-  // received (normal completion) as well as on genuine disconnect. We must
-  // check `req.complete` to distinguish the two: `true` means the body was
-  // fully consumed (normal), `false` means the client disconnected early.
-  req.on("close", () => {
-    if (!req.complete && !res.writableFinished) {
-      // Client disconnected before upload completed
-      debug("Client disconnected mid-upload, destroying streams");
-      if (filePassThrough && !filePassThrough.destroyed) {
-        filePassThrough.destroy(new Error("client_aborted"));
-      }
-      // Destroy busboy to prevent it from hanging on partial data.
-      // This is a no-op if busboy already finished.
-      bb.destroy();
-    }
-  });
-
-  // Pipe the incoming request into busboy
-  req.pipe(bb);
-});
+app.post(
+  "/upload",
+  uploadLimiter,
+  apiKeyAuth,
+  createUploadSizeGuard(MAX_UPLOAD_BYTES),
+  createUploadHandler(MAX_UPLOAD_BYTES),
+);
 
 // -- Start server (HTTP or HTTPS) ---------------------------------------------
 const PORT = parseInt(process.env.PORT || "3000", 10);
@@ -1048,6 +446,7 @@ function printStartupBanner(): void {
     maxUploadBytes: MAX_UPLOAD_BYTES,
     disabledKnownTools: disabled.known,
     disabledUnknownCount: disabled.unknownCount,
+    customerMapCustomers: customerMode ? customerMode.mappedCustomers : null,
   });
   for (const line of lines) {
     console.log(line);
@@ -1072,6 +471,9 @@ function shutdown(signal: string) {
     certWatcher.close();
     certWatcher = null;
   }
+
+  // Stop reloading the customer map if active
+  customerMode?.stop();
 
   httpServer.close(() => {
     console.log(`${tlsConfig ? "HTTPS" : "HTTP"} server closed.`);

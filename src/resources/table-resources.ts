@@ -17,16 +17,7 @@ import {
   TableClient,
   AzureNamedKeyCredential,
 } from "@azure/data-tables";
-import { getStorageConfig } from "../config.js";
-
-// ── Singleton Table Service Client ─────────────────────────────
-const config = getStorageConfig();
-const tableCredential = new AzureNamedKeyCredential(config.accountName, config.accountKey);
-const tableServiceUrl =
-  config.tableServiceUrl || `https://${config.accountName}.table.core.windows.net`;
-const isInsecure = tableServiceUrl.startsWith("http://");
-const tableClientOptions = isInsecure ? { allowInsecureConnection: true } : {};
-const tableServiceClient = new TableServiceClient(tableServiceUrl, tableCredential, tableClientOptions);
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -34,32 +25,38 @@ const MAX_LIST_ITEMS = 500;
 /** Maximum number of cached TableClient instances to prevent unbounded memory growth. */
 const MAX_TABLE_CLIENT_CACHE = 100;
 
-/** Cache of TableClient instances keyed by table name. */
-const tableClientCache = new Map<string, TableClient>();
-
-/**
- * Returns a cached TableClient for the given table name, creating one if needed.
- */
-function getTableClient(tableName: string): TableClient {
-  let client = tableClientCache.get(tableName);
-  if (!client) {
-    // Evict oldest entry if cache is full (simple FIFO eviction)
-    if (tableClientCache.size >= MAX_TABLE_CLIENT_CACHE) {
-      const oldestKey = tableClientCache.keys().next().value;
-      if (oldestKey) tableClientCache.delete(oldestKey);
-    }
-    client = new TableClient(tableServiceUrl, tableName, tableCredential, tableClientOptions);
-    tableClientCache.set(tableName, client);
-  }
-  return client;
-}
-
 /**
  * Registers all Table Storage MCP resources on the given server instance.
  *
  * @param server - The McpServer to register resources on.
+ * @param config - The request's storage account: every read is made for
+ *   this account alone.
  */
-export function registerTableResources(server: McpServer): void {
+export function registerTableResources(server: McpServer, config: StorageConfig): void {
+  const tableCredential = new AzureNamedKeyCredential(config.accountName, config.accountKey);
+  const tableServiceUrl = getServiceUrl(config, "table");
+  const isInsecure = tableServiceUrl.startsWith("http://");
+  const tableClientOptions = isInsecure ? { allowInsecureConnection: true } : {};
+  const tableServiceClient = new TableServiceClient(tableServiceUrl, tableCredential, tableClientOptions);
+
+  // Per-account cache of TableClient instances keyed by table name.
+  const tableClientCache = new Map<string, TableClient>();
+
+  /** Returns a cached TableClient for the given table name, creating one if needed. */
+  function getTableClient(tableName: string): TableClient {
+    let client = tableClientCache.get(tableName);
+    if (!client) {
+      // Evict oldest entry if cache is full (simple FIFO eviction)
+      if (tableClientCache.size >= MAX_TABLE_CLIENT_CACHE) {
+        const oldestKey = tableClientCache.keys().next().value;
+        if (oldestKey) tableClientCache.delete(oldestKey);
+      }
+      client = new TableClient(tableServiceUrl, tableName, tableCredential, tableClientOptions);
+      tableClientCache.set(tableName, client);
+    }
+    return client;
+  }
+
   // ── 1. List Tables (static resource) ───────────────────────
   server.resource(
     "table-list",

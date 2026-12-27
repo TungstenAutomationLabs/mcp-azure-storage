@@ -23,6 +23,7 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerQueueTools } from "../../src/tools/queue-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 import { registerQueueResources } from "../../src/resources/queue-resources.js";
 
 const SKIP = !process.env.TEST_INTEGRATION;
@@ -41,8 +42,8 @@ describe.skipIf(SKIP)("queue-tools integration (Azurite)", () => {
     queueServiceClient = new QueueServiceClient(url, credential);
 
     app = createTestApp((server) => {
-      registerQueueTools(server);
-      registerQueueResources(server);
+      registerQueueTools(server, getStorageConfig());
+      registerQueueResources(server, getStorageConfig());
     });
   });
 

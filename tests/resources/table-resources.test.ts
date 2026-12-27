@@ -30,9 +30,10 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerTableResources } from "../../src/resources/table-resources.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createTableResourceApp() {
-  return createTestApp((server) => registerTableResources(server));
+  return createTestApp((server) => registerTableResources(server, getStorageConfig()));
 }
 
 describe("table-resources", () => {

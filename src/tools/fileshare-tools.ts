@@ -27,25 +27,25 @@ import {
   ShareServiceClient,
   StorageSharedKeyCredential,
 } from "@azure/storage-file-share";
-import { getStorageConfig } from "../config.js";
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /**
  * Register all 8 File Share tools on the given MCP server.
  *
  * Creates a singleton ShareServiceClient that reuses the internal HTTP
  * connection pool across all tool invocations.
+ *
+ * @param server - The MCP server to register on.
+ * @param config - The request's storage account: every call of these tools
+ *   is made for this account alone.
  */
-export function registerFileShareTools(server: McpServer): void {
-  const config = getStorageConfig();
-
+export function registerFileShareTools(server: McpServer, config: StorageConfig): void {
   // Singleton client — shared across all file share tool calls for connection reuse.
   const credential = new StorageSharedKeyCredential(
     config.accountName,
     config.accountKey
   );
-  const fileServiceUrl =
-    config.fileServiceUrl || `https://${config.accountName}.file.core.windows.net`;
-  const shareServiceClient = new ShareServiceClient(fileServiceUrl, credential);
+  const shareServiceClient = new ShareServiceClient(getServiceUrl(config, "file"), credential);
 
   // ── SHARE MANAGEMENT ─────────────────────────────────────────────────────
 

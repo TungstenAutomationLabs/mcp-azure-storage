@@ -39,9 +39,10 @@ import {
   extractToolsList,
 } from "../helpers/mcp-test-harness.js";
 import { registerTableTools } from "../../src/tools/table-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createTableTestApp() {
-  return createTestApp((server) => registerTableTools(server));
+  return createTestApp((server) => registerTableTools(server, getStorageConfig()));
 }
 
 describe("table-tools", () => {

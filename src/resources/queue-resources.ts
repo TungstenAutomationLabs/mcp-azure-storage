@@ -14,14 +14,7 @@
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { QueueServiceClient, StorageSharedKeyCredential } from "@azure/storage-queue";
-import { getStorageConfig } from "../config.js";
-
-// ── Singleton Queue Service Client ─────────────────────────────
-const config = getStorageConfig();
-const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
-const queueServiceUrl =
-  config.queueServiceUrl || `https://${config.accountName}.queue.core.windows.net`;
-const queueServiceClient = new QueueServiceClient(queueServiceUrl, credential);
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -30,8 +23,13 @@ const MAX_LIST_ITEMS = 500;
  * Registers all Queue Storage MCP resources on the given server instance.
  *
  * @param server - The McpServer to register resources on.
+ * @param config - The request's storage account: every read is made for
+ *   this account alone.
  */
-export function registerQueueResources(server: McpServer): void {
+export function registerQueueResources(server: McpServer, config: StorageConfig): void {
+  const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
+  const queueServiceClient = new QueueServiceClient(getServiceUrl(config, "queue"), credential);
+
   // ── 1. List Queues (static resource) ───────────────────────
   server.resource(
     "queue-list",

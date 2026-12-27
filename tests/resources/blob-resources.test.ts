@@ -51,9 +51,10 @@ import {
   extractResourcesList,
 } from "../helpers/mcp-test-harness.js";
 import { registerBlobResources } from "../../src/resources/blob-resources.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createBlobResourceApp() {
-  return createTestApp((server) => registerBlobResources(server));
+  return createTestApp((server) => registerBlobResources(server, getStorageConfig()));
 }
 
 describe("blob-resources", () => {

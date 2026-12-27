@@ -1,0 +1,512 @@
+/**
+ * POST /upload -- Direct file upload via multipart form-data (streaming).
+ *
+ * This REST endpoint bypasses the MCP JSON-RPC transport entirely, allowing
+ * any HTTP client (curl, Python, browser, CI/CD) to upload files directly
+ * to Azure Blob Storage without base64 encoding.
+ *
+ * The file is streamed directly from the HTTP request to Azure Blob Storage
+ * via busboy + BlockBlobClient.uploadStream. No temp files, no full-file
+ * buffering in memory. This keeps RSS bounded even for multi-GB uploads.
+ *
+ * If Content-Length exceeds MAX_UPLOAD_BYTES, the request is rejected
+ * early with a 413 response that includes a pre-signed write SAS URL so
+ * the caller can upload directly to Azure Storage, bypassing this server.
+ *
+ * Usage:
+ *   curl -X POST https://<host>/upload \
+ *     -H "X-API-Key: <key>" \
+ *     -F "file=@./report.pdf" \
+ *     -F "containerName=my-container" \
+ *     -F "blobName=reports/2024/report.pdf"
+ *
+ * Security: Protected by the same API key middleware as /mcp.
+ *
+ * Every upload, and the direct upload link a too-large request is given, is for
+ * the request's account alone: the account the API key middleware chose from
+ * the presented key (accounts/request-account). Kept apart from server.ts,
+ * which starts listening when imported, so the route can be tested as it runs.
+ *
+ * @module upload-route
+ */
+
+import type { Request, Response, NextFunction } from "express";
+import Busboy from "busboy";
+import { PassThrough } from "stream";
+import {
+  BlobServiceClient,
+  ContainerSASPermissions,
+  generateBlobSASQueryParameters,
+  SASProtocol,
+} from "@azure/storage-blob";
+import {
+  type StorageConfig,
+  getCredential,
+  getServiceUrl,
+  getSharedKeyCredential,
+  hasSharedKey,
+} from "./config.js";
+import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
+import { debug, error as logError } from "./utils/otel-logger.js";
+
+// -- BlobServiceClient for /upload --------------------------------------------
+// One client per account configuration, reused across uploads as the single
+// client of earlier versions was (a managed identity credential keeps its
+// token). Keyed by the configuration object itself: the server's own is one
+// object for the life of the process, and a customer's is a new object each
+// time its secrets are read, so a client is never shared between accounts and
+// one built with an old key is dropped with it.
+const uploadClients = new WeakMap<StorageConfig, Promise<BlobServiceClient>>();
+
+function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServiceClient> {
+  const known = uploadClients.get(config);
+  if (known) return known;
+  const created = getCredential(config).then(
+    (credential) => new BlobServiceClient(getServiceUrl(config, "blob"), credential),
+  );
+  uploadClients.set(config, created);
+  // A failure is not kept: the next upload tries again.
+  created.catch(() => uploadClients.delete(config));
+  return created;
+}
+
+/**
+ * Content-Length pre-check middleware.
+ *
+ * If the Content-Length header indicates a file larger than the configured
+ * limit, reject immediately with 413 and a helpful JSON body. For requests
+ * that include a containerName and blobName in the query string, we include
+ * a pre-signed write SAS URL so the caller can upload directly to Azure
+ * Storage instead.
+ *
+ * This fires BEFORE busboy starts consuming the request body, so the
+ * connection is closed cleanly -- no partial reads, no hung streams.
+ */
+export function createUploadSizeGuard(maxUploadBytes: number) {
+  return function uploadSizeGuard(req: Request, res: Response, next: NextFunction): void {
+    const contentLength = parseInt(req.headers["content-length"] || "0", 10);
+
+    if (contentLength > maxUploadBytes) {
+      // Best-effort: generate a write SAS URL if we can parse enough from the request
+      // to know the container. Query params are available before body parsing.
+      let directUploadUrl: string | undefined;
+      const containerName = req.query.containerName as string | undefined;
+      const blobName = req.query.blobName as string | undefined;
+
+      if (containerName && blobName) {
+        try {
+          // The request's account: the direct upload link opens it alone.
+          const config = requestAccount(res).config;
+          if (!hasSharedKey(config)) throw new Error("no shared key");
+          const credential = getSharedKeyCredential(config);
+          const expiresOn = new Date();
+          expiresOn.setHours(expiresOn.getHours() + 1);
+
+          const sasToken = generateBlobSASQueryParameters(
+            {
+              containerName,
+              permissions: ContainerSASPermissions.parse("rwl"),
+              startsOn: new Date(),
+              expiresOn,
+              protocol: SASProtocol.HttpsAndHttp,
+            },
+            credential
+          ).toString();
+
+          directUploadUrl = `https://${config.accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`;
+        } catch {
+          // Config not available or no shared key -- skip the SAS URL
+        }
+      }
+
+      res.status(413).json({
+        code: "too_large",
+        error: "File too large",
+        maxBytes: maxUploadBytes,
+        suggestion: "Reduce file size or split into parts",
+        ...(directUploadUrl && {
+          directUploadUrl,
+          directUploadMethod: "PUT",
+          directUploadHeaders: { "x-ms-blob-type": "BlockBlob" },
+          expiresInHours: 1,
+        }),
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * Streaming upload handler using busboy.
+ *
+ * Parses multipart/form-data on the fly. The file field ("file") is piped
+ * through a metered PassThrough that enforces the upload limit (MAX_UPLOAD_BYTES) at the stream
+ * level, then directly to Azure Blob Storage via BlockBlobClient.uploadStream.
+ *
+ * Because uploadStream commits the blob only after ALL blocks are uploaded
+ * (via commitBlockList), aborting the stream mid-upload means the final
+ * commit never happens and no partial blob is visible.
+ *
+ * Form fields (containerName, blobName, metadata) may arrive before or after
+ * the file -- busboy emits them in order, so we collect fields as they arrive
+ * and start the Azure upload only once the file stream begins. Field
+ * validation happens after busboy's "close" event when all parts have been
+ * received.
+ */
+export function createUploadHandler(maxUploadBytes: number) {
+  return function uploadHandler(req: Request, res: Response): void {
+    // The account authentication chose from the presented key, and only it.
+    const account = requestAccount(res);
+
+    // Guard: Content-Type must be multipart/form-data
+    const ct = req.headers["content-type"] || "";
+    if (!ct.includes("multipart/form-data")) {
+      res.status(400).json({ error: "Expected Content-Type: multipart/form-data" });
+      return;
+    }
+
+    // -- State for collecting form parts --
+    const fields: Record<string, string> = {};
+    let fileReceived = false;
+    let fileName = "";
+    let mimeType = "application/octet-stream";
+    let bytesReceived = 0;
+    let limitExceeded = false;
+    let responded = false;    // guard against double-response
+    let uploadPromise: Promise<void> | null = null;
+    let filePassThrough: PassThrough | null = null;
+    let uploadError: Error | null = null; // captured upload rejection (see .catch below)
+
+    // -- Constants for Azure upload --
+    const UPLOAD_BUFFER_SIZE = 4 * 1024 * 1024; // 4 MiB per block
+    const MAX_BUFFERS = 4;                       // bounded concurrency
+
+    const bb = Busboy({
+      headers: req.headers as Record<string, string>,
+      limits: {
+        fileSize: maxUploadBytes,
+        files: 1,        // accept exactly one file field
+      },
+    });
+
+    // -- Field handler -- collect containerName, blobName, metadata --
+    bb.on("field", (name: string, value: string) => {
+      fields[name] = value;
+    });
+
+    // -- File handler -- stream to Azure via PassThrough --
+    bb.on("file", (name: string, stream, info) => {
+      if (name !== "file") {
+        // Drain unexpected file fields
+        stream.resume();
+        return;
+      }
+
+      fileReceived = true;
+      fileName = info.filename;
+      mimeType = info.mimeType || "application/octet-stream";
+
+      // Guard: containerName must be available before the file part arrives.
+      // If the file part is sent before the required fields, the upload promise
+      // would return early without consuming filePassThrough, causing busboy to
+      // stall on back-pressure and the request to hang forever.
+      if (!fields.containerName) {
+        // Drain the incoming file stream to prevent back-pressure hang
+        stream.resume();
+        if (!res.headersSent) {
+          responded = true;
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: "invalid_field_order",
+            message: "containerName and blobName fields must appear before the file part in the multipart form",
+          }));
+        }
+        return;
+      }
+
+      // Metered PassThrough -- counts bytes and enforces limit
+      filePassThrough = new PassThrough();
+      // Attach an error handler to prevent unhandled 'error' events from
+      // crashing the process when destroy(err) is called (e.g. client abort,
+      // too_large, missing_field). The actual error is handled by the upload
+      // promise's catch block.
+      filePassThrough.on("error", (err) => {
+        debug(`Upload stream error: ${err.message}`);
+      });
+
+      stream.on("data", (chunk: Buffer) => {
+        bytesReceived += chunk.length;
+        if (bytesReceived > maxUploadBytes && !limitExceeded) {
+          limitExceeded = true;
+          // Destroy the PassThrough to signal abort to uploadStream.
+          // This causes uploadStream to reject before committing.
+          filePassThrough!.destroy(new Error("too_large"));
+          stream.destroy();
+        }
+      });
+
+      // busboy emits 'limit' when fileSize limit is hit
+      stream.on("limit", () => {
+        if (!limitExceeded) {
+          limitExceeded = true;
+          filePassThrough!.destroy(new Error("too_large"));
+        }
+      });
+
+      // Handle errors on the busboy file sub-stream. When the request is
+      // destroyed mid-upload, pipe() does NOT propagate errors from source
+      // to destination, so we must catch them here and forward to the
+      // PassThrough to abort the Azure upload.
+      stream.on("error", (err: Error) => {
+        debug(`Busboy file stream error: ${err.message}`);
+        if (filePassThrough && !filePassThrough.destroyed) {
+          filePassThrough.destroy(err);
+        }
+      });
+
+      stream.pipe(filePassThrough);
+
+      //
+      // CRITICAL: Attach .catch() immediately to prevent an unhandled
+      // rejection if the upload rejects and bb.on("close") never fires
+      // (which happens when the client aborts and req is destroyed --
+      // busboy does not guarantee a "close" event on upstream abort).
+      // The actual error is handled either by the bb.on("close") try/catch
+      // (when close does fire) or by the req.on("close") cleanup below
+      // (when the client disconnects). The .catch() here is purely a
+      // safety net to ensure the rejection is always observed.
+      uploadPromise = (async () => {
+        const containerName = fields.containerName;
+        const blobName = fields.blobName || fileName;
+
+        if (!containerName) {
+          // Fields haven't arrived yet -- upload will be started in close handler
+          return;
+        }
+
+        const blobServiceClient = await uploadBlobServiceClient(account.config);
+        const containerClient = blobServiceClient.getContainerClient(containerName);
+        const blockBlobClient = containerClient.getBlockBlobClient(blobName);
+
+        await blockBlobClient.uploadStream(
+          filePassThrough!,
+          UPLOAD_BUFFER_SIZE,
+          MAX_BUFFERS,
+          {
+            blobHTTPHeaders: { blobContentType: mimeType },
+          }
+        );
+      })().catch((err: unknown) => {
+        // CRITICAL: Absorb the rejection so it NEVER becomes an unhandled
+        // rejection. When the client aborts mid-upload, req is destroyed,
+        // which destroys filePassThrough, which causes uploadStream to
+        // reject. However, busboy does NOT guarantee a "close" event when
+        // its source stream is destroyed, so bb.on("close") may never
+        // fire to await this promise. Without this .catch(), the rejected
+        // promise has no observer -> Node.js exits with unhandled rejection.
+        //
+        // We store the error in uploadError so bb.on("close") (if it fires)
+        // can inspect it and respond to the client appropriately.
+        uploadError = err instanceof Error ? err : new Error(String(err));
+        const msg = uploadError.message;
+        if (msg !== "client_aborted" && msg !== "too_large" && msg !== "missing_field") {
+          logError("Upload stream error (caught safety net)", { error: msg, ...accountLogAttributes(account) });
+        } else {
+          debug(`Upload stream terminated: ${msg}`);
+        }
+        // Do NOT re-throw -- the promise must resolve so it is never unhandled.
+      });
+    });
+
+    // -- Close handler -- all parts received; validate and respond --
+    bb.on("close", async () => {
+      if (responded) return;
+
+      // -- Check if the stream limit was exceeded --
+      if (limitExceeded) {
+        responded = true;
+        if (!res.headersSent) {
+          res.status(413).json({
+            code: "too_large",
+            error: "File too large",
+            maxBytes: maxUploadBytes,
+            suggestion: "Reduce file size or split into parts",
+          });
+        }
+        return;
+      }
+
+      // -- Validate required fields --
+      if (!fileReceived) {
+        responded = true;
+        res.status(400).json({ error: "No file provided. Send a multipart form with a 'file' field." });
+        return;
+      }
+
+      const containerName = fields.containerName;
+      if (!containerName) {
+        responded = true;
+        // Destroy the PassThrough to abort any pending upload
+        filePassThrough?.destroy(new Error("missing_field"));
+        res.status(400).json({ error: "Missing required field: containerName" });
+        return;
+      }
+
+      const blobName = fields.blobName || fileName;
+      if (!blobName) {
+        responded = true;
+        filePassThrough?.destroy(new Error("missing_field"));
+        res.status(400).json({ error: "Missing required field: blobName (or upload a file with a filename)" });
+        return;
+      }
+
+      // -- Parse optional metadata --
+      let metadata: Record<string, string> | undefined;
+      if (fields.metadata) {
+        try {
+          metadata = JSON.parse(fields.metadata);
+        } catch {
+          responded = true;
+          filePassThrough?.destroy(new Error("invalid_metadata"));
+          res.status(400).json({ error: "Invalid metadata JSON. Provide a JSON object string, e.g. '{\"author\":\"Alice\"}'" });
+          return;
+        }
+      }
+
+      try {
+        // If upload was already started (containerName was available when file arrived),
+        // just wait for it to complete. Otherwise, start it now.
+        if (uploadPromise) {
+          await uploadPromise;
+          // Check if the upload was aborted (error absorbed by .catch above)
+          if (uploadError) {
+            throw uploadError;
+          }
+          // If the upload promise resolved without actually calling uploadStream
+          // (because containerName wasn't available), we need to do it now
+          if (!fields.containerName) {
+            // This branch shouldn't normally happen -- containerName was checked above
+            throw new Error("containerName not available for upload");
+          }
+        }
+
+        // If uploadPromise was null (no file handler fired -- shouldn't happen since
+        // fileReceived is true above), or if containerName wasn't available when the
+        // file handler fired, do the upload now.
+        if (!uploadPromise || !fields.containerName) {
+          // containerName was validated above, so this is the deferred-upload path
+          const blobServiceClient = await uploadBlobServiceClient(account.config);
+          const containerClient = blobServiceClient.getContainerClient(containerName);
+          const blockBlobClient = containerClient.getBlockBlobClient(blobName);
+
+          await blockBlobClient.uploadStream(
+            filePassThrough!,
+            UPLOAD_BUFFER_SIZE,
+            MAX_BUFFERS,
+            {
+              blobHTTPHeaders: { blobContentType: mimeType },
+            }
+          );
+        }
+
+        // -- Set metadata (separate call, after blob is committed) --
+        if (metadata && Object.keys(metadata).length > 0) {
+          const blobServiceClient = await uploadBlobServiceClient(account.config);
+          const containerClient = blobServiceClient.getContainerClient(containerName);
+          const blockBlobClient = containerClient.getBlockBlobClient(blobName);
+          await blockBlobClient.setMetadata(metadata);
+        }
+
+        responded = true;
+        res.status(200).json({
+          success: true,
+          blobName,
+          containerName,
+          contentType: mimeType,
+          size: bytesReceived,
+          metadataSet: metadata ? Object.keys(metadata).length : 0,
+        });
+      } catch (error: unknown) {
+        if (responded) return;
+        responded = true;
+        const message = error instanceof Error ? error.message : "Upload failed";
+
+        // Check if client aborted -- no point responding to a dead connection
+        if (message === "client_aborted") {
+          debug("Upload aborted by client (bb.close path)");
+          return;
+        }
+
+        // Check if this was a limit error from our metered stream
+        if (message === "too_large") {
+          if (!res.headersSent) {
+            res.status(413).json({
+              code: "too_large",
+              error: "File too large",
+              maxBytes: maxUploadBytes,
+              suggestion: "Reduce file size or split into parts",
+            });
+          }
+          return;
+        }
+
+        logError("Upload error", { error: message, ...accountLogAttributes(account) });
+        if (!res.headersSent) {
+          const isTimeout = message.includes("timeout") || message.includes("ETIMEDOUT");
+          const status = isTimeout ? 504 : 500;
+          res.status(status).json({
+            error: message,
+            suggestion: status === 504
+              ? "The upload timed out. For large files, use a write SAS URL to upload directly to Azure Blob Storage."
+              : "Upload failed. Check server logs for details.",
+          });
+        }
+      }
+    });
+
+    // -- Error handler -- busboy parse errors --
+    bb.on("error", (err: Error) => {
+      if (responded) return;
+      responded = true;
+      filePassThrough?.destroy(err);
+      logError("Busboy parse error", { error: err.message });
+      if (!res.headersSent) {
+        res.status(400).json({ error: `Multipart parse error: ${err.message}` });
+      }
+    });
+
+    // -- Request error handler --
+    // When the underlying TCP socket errors (ECONNRESET, EPIPE during client
+    // abort), Node.js emits an 'error' event on req. Without a listener,
+    // this becomes an uncaught exception that crashes the process.
+    req.on("error", (err: Error) => {
+      debug(`Upload request stream error: ${err.message}`);
+      if (filePassThrough && !filePassThrough.destroyed) {
+        filePassThrough.destroy(new Error("client_aborted"));
+      }
+    });
+
+    // -- Client abort -- destroy streams to stop processing --
+    // Since Node.js 16, `close` fires when the request body has been fully
+    // received (normal completion) as well as on genuine disconnect. We must
+    // check `req.complete` to distinguish the two: `true` means the body was
+    // fully consumed (normal), `false` means the client disconnected early.
+    req.on("close", () => {
+      if (!req.complete && !res.writableFinished) {
+        // Client disconnected before upload completed
+        debug("Client disconnected mid-upload, destroying streams");
+        if (filePassThrough && !filePassThrough.destroyed) {
+          filePassThrough.destroy(new Error("client_aborted"));
+        }
+        // Destroy busboy to prevent it from hanging on partial data.
+        // This is a no-op if busboy already finished.
+        bb.destroy();
+      }
+    });
+
+    // Pipe the incoming request into busboy
+    req.pipe(bb);
+  };
+}
