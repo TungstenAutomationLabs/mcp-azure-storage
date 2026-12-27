@@ -34,7 +34,7 @@ Read **[`AGENTS.md`](AGENTS.md)** in full before making any changes. It contains
 ## Key Commands
 
 ```bash
-npm test                    # Run all unit tests (598 tests, 33 files)
+npm test                    # Run all unit tests (939 tests, 44 files)
 npm run build               # TypeScript compile + copy CJS files
 npm audit                   # Must return 0 vulnerabilities
 npm run test:integration    # Azurite integration tests (start Docker first)

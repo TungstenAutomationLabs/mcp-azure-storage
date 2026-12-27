@@ -33,8 +33,8 @@ export interface CustomerSettings {
   readonly vaultTimeoutMs: number;
   /** How many customers' vaults are read at once. */
   readonly vaultConcurrency: number;
-  /** The name of the secret holding a customer's storage account key. */
-  readonly accountKeySecret: string;
+  /** The name of the vault item (secret) holding each customer's storage account key. */
+  readonly accountItemName: string;
   /** The shortest key a customer may present; a shorter one is refused. */
   readonly apiKeyMinLength: number;
   /** The client id of the server's user-assigned managed identity, when it has one. */
@@ -50,7 +50,7 @@ export const CUSTOMER_SETTING_DEFAULTS = Object.freeze({
   secretCacheSeconds: 300,
   vaultTimeoutMs: 10_000,
   vaultConcurrency: 4,
-  accountKeySecret: "storage-account-key",
+  accountItemName: "storage-account-key",
   apiKeyMinLength: 32,
 });
 
@@ -98,9 +98,9 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     throw new CustomerSettingError("KD_CUSTOMER_STORAGE_PREFIX", "1 to 8 lower-case letters and digits");
   }
 
-  const accountKeySecret =
-    (env.CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET ?? "").trim() || CUSTOMER_SETTING_DEFAULTS.accountKeySecret;
-  if (!SECRET_NAME_PATTERN.test(accountKeySecret)) {
+  const accountItemName =
+    (env.CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET ?? "").trim() || CUSTOMER_SETTING_DEFAULTS.accountItemName;
+  if (!SECRET_NAME_PATTERN.test(accountItemName)) {
     throw new CustomerSettingError(
       "CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET",
       "a Key Vault secret name (letters, digits and hyphens, 1 to 127)",
@@ -135,7 +135,7 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     secretCacheMs: secretCacheSeconds * 1000,
     vaultTimeoutMs,
     vaultConcurrency: intSetting(env, "CUSTOMER_VAULT_CONCURRENCY", CUSTOMER_SETTING_DEFAULTS.vaultConcurrency, 1, 64),
-    accountKeySecret,
+    accountItemName,
     apiKeyMinLength: intSetting(env, "CUSTOMER_API_KEY_MIN_LENGTH", CUSTOMER_SETTING_DEFAULTS.apiKeyMinLength, 16, 4096),
     managedIdentityClientId: clientId || undefined,
   });

@@ -71,7 +71,7 @@ export function testSettings(overrides: Partial<CustomerSettings> = {}): Custome
     secretCacheMs: 300_000,
     vaultTimeoutMs: 2_000,
     vaultConcurrency: 4,
-    accountKeySecret: ACCOUNT_KEY_SECRET,
+    accountItemName: ACCOUNT_KEY_SECRET,
     apiKeyMinLength: 32,
     managedIdentityClientId: undefined,
     ...overrides,

@@ -32,7 +32,7 @@ describe("getCustomerSettings", () => {
     expect(s.secretCacheMs).toBe(300_000);
     expect(s.vaultTimeoutMs).toBe(10_000);
     expect(s.vaultConcurrency).toBe(4);
-    expect(s.accountKeySecret).toBe("storage-account-key");
+    expect(s.accountItemName).toBe("storage-account-key");
     expect(s.apiKeyMinLength).toBe(32);
     expect(s.managedIdentityClientId).toBeUndefined();
     expect(CUSTOMER_SETTING_DEFAULTS.storagePrefix).toBe("kdc");
@@ -60,7 +60,7 @@ describe("getCustomerSettings", () => {
       secretCacheMs: 60_000,
       vaultTimeoutMs: 1500,
       vaultConcurrency: 8,
-      accountKeySecret: "account-key-2",
+      accountItemName: "account-key-2",
       apiKeyMinLength: 40,
       managedIdentityClientId: "00000000-0000-0000-0000-000000000001",
     });

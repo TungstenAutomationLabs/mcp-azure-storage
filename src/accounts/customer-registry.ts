@@ -241,13 +241,13 @@ export class CustomerRegistry implements CustomerKeyResolver {
   /** Read one customer's secrets, and hold them if they pass. */
   private async load(entry: Entry): Promise<void> {
     const { id, vault, apiKeySecret } = entry.customer;
-    const { accountKeySecret, vaultTimeoutMs, apiKeyMinLength, secretCacheMs } = this.deps.settings;
+    const { accountItemName, vaultTimeoutMs, apiKeyMinLength, secretCacheMs } = this.deps.settings;
     const read = (name: string) => this.deps.reader.read(vault, name, AbortSignal.timeout(vaultTimeoutMs));
     try {
       // A frozen customer's key is read only to compare it: never its account key.
       const [apiKey, accountKey] = await Promise.all([
         read(apiKeySecret),
-        entry.served ? read(accountKeySecret) : Promise.resolve(null),
+        entry.served ? read(accountItemName) : Promise.resolve(null),
       ]);
       // Removed, frozen or changed while its vault was read: what was read is dropped.
       if (this.entries.get(id) !== entry) return;
