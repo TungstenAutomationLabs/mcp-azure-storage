@@ -14,6 +14,7 @@ Deploys to **Azure Container Apps** with automatic HTTPS, user-assigned managed 
 - **URL-based upload** — `blob-upload-from-url` tool fetches files server-side (no base64 through LLM context)
 - **Dual-mode transport** — stateful sessions for MCP clients + stateless one-shot for HTTP testing
 - **API key authentication** with constant-time comparison (X-API-Key header or Bearer token)
+- **Several customers from one server** (optional) -- with a customer map, each customer's own key opens that customer's own storage account alone, its secrets read from its own Key Vault; adding a customer needs no deploy (see [Serving several customers](#serving-several-customers-customer-map))
 - **Rate limiting** — per-endpoint budgets with API-key-aware identity; configurable window and max requests
 - **Security headers** via Helmet
 - **Session TTL** — automatic cleanup of idle sessions (30 min)
@@ -72,12 +73,24 @@ Deploys to **Azure Container Apps** with automatic HTTPS, user-assigned managed 
 ```
 mcp-azure-storage/
 ├── src/
-│   ├── server.ts                  # Express app, MCP transport, session management
-│   ├── config.ts                  # Storage config from env vars (singleton)
+│   ├── server.ts                  # Express app: middleware, rate limits, routes, startup, shutdown
+│   ├── mcp-server.ts              # Per-request MCP server for the request's account + POST /mcp handler
+│   ├── upload-route.ts            # POST /upload streaming route (for the request's account)
+│   ├── config.ts                  # Storage config from env vars (singleton), per-account helpers
 │   ├── instrumentation.cjs        # OpenTelemetry SDK bootstrap (loaded via --require before app starts)
 │   ├── session-attributes.cjs     # Extracts mcp-session-id header for OTel trace correlation
+│   ├── vault-span-filter.cjs      # No telemetry span for Key Vault requests (customer map)
+│   ├── accounts/                  # Several customers' accounts (customer map, optional)
+│   │   ├── request-account.ts     # The account a request is served against, chosen by its key
+│   │   ├── customer-settings.ts   # Customer map settings and their defaults
+│   │   ├── customer-account-name.ts # A customer's storage account name, derived from its id
+│   │   ├── customer-map.ts        # Customer map check (the fields the server reads)
+│   │   ├── customer-map-file.ts   # Map file reading and reload on change
+│   │   ├── customer-registry.ts   # Customers' secrets, expiry, key matching, refusals
+│   │   ├── customer-mode.ts       # Start-up wiring for the customer map
+│   │   └── vault-secrets.ts       # Key Vault reads with the server's managed identity
 │   ├── middleware/
-│   │   └── api-key.ts             # API key auth (X-API-Key / Bearer)
+│   │   └── api-key.ts             # API key auth (X-API-Key / Bearer); chooses the request's account
 │   ├── tools/
 │   │   ├── blob-tools.ts          # 14 tools -- container + blob CRUD, head, set-tier, SAS, metadata, batch delete, URL upload
 │   │   ├── queue-tools.ts         #  8 tools -- queue CRUD + message operations + lease renewal
@@ -123,16 +136,28 @@ mcp-azure-storage/
 │   ├── config.test.ts             # Config module tests
 │   ├── instrumentation.test.ts    # OTel instrumentation bootstrap tests
 │   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
+│   ├── server-customer-map.test.ts # Real server with a customer map (start-up, refusals, no secrets in output)
 │   ├── session-attributes.test.ts # Session attribute extraction tests
+│   ├── vault-span-filter.test.ts  # Key Vault requests get no telemetry span
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
-│   ├── tls-server.test.ts         # TLS termination and certificate hot-reload
+│   ├── tls-server.test.ts         # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
 │   ├── helpers/
+│   │   ├── customer-fixtures.ts   # Synthetic customers, maps and an in-memory vault
 │   │   ├── mcp-test-harness.ts    # Stateless MCP endpoint + SSE-aware helpers
 │   │   ├── server-process.ts      # Child-process server launcher for security tests
 │   │   └── tls-cert-helper.ts     # Self-signed certificate generator for TLS tests
+│   ├── accounts/
+│   │   ├── account-isolation.test.ts    # Every tool, resource, SAS and upload reaches the key's own account alone
+│   │   ├── customer-account-name.test.ts # Account name rule
+│   │   ├── customer-map.test.ts         # Map check and refusals
+│   │   ├── customer-map-file.test.ts    # Map file reading and reload
+│   │   ├── customer-registry.test.ts    # Secrets, expiry, removal, freezing, failed reads, repeated keys
+│   │   ├── customer-settings.test.ts    # Settings and defaults
+│   │   └── vault-secrets.test.ts        # Key Vault reader (identity, time limit, bounded failures)
 │   ├── middleware/
 │   │   ├── api-key.test.ts        # API key auth tests (503/401/403/pass-through)
+│   │   ├── api-key-customers.test.ts # API key auth with a customer map (account choice, 401)
 │   │   ├── disabled-tools.test.ts # Disabled-tool gating tests
 │   │   └── rate-limit.test.ts     # Rate limiting tests
 │   ├── tools/
@@ -164,6 +189,7 @@ mcp-azure-storage/
 │   └── integration/
 │       ├── blob-integration.test.ts               # Azurite blob CRUD smoke test
 │       ├── queue-integration.test.ts              # Azurite queue CRUD smoke test
+│       ├── routes-integration.test.ts             # Azurite: the /mcp and /upload routes as mounted
 │       ├── table-integration.test.ts              # Azurite table CRUD smoke test
 │       ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
 │       └── upload-integration.test.ts             # Streaming upload integration tests
@@ -184,6 +210,9 @@ mcp-azure-storage/
 ├── .dockerignore                  # Excludes .env, docs, infra from image
 ├── azure.yaml                     # Azure Developer CLI project definition
 ├── ENVIRONMENTS.md                # Multi-environment deployment guide (dev, test, prod)
+├── CHANGELOG.md                   # Version history (Keep a Changelog)
+├── release-notes/                 # Release notes, one file per version
+├── THIRD-PARTY-LICENSES.md        # Licences of the libraries used
 ├── .azure.env.example             # Template for azd deployment environment variables
 ├── .env.example                   # Template for local environment variables
 ├── .gitignore                     # Ignores .env, dist, node_modules, docs
@@ -432,7 +461,7 @@ The `store-info` tool returns a read-only snapshot of the server's runtime confi
 | `sas.protocol` | SAS protocol: `"https"` or `"https,http"` (env: `SAS_PROTOCOL`). |
 | `disabledTools` | Canonical (lowercase) list of tools disabled via `DISABLED_TOOLS`. |
 | `auth.mode` | Authentication mode: `"shared_key"`, `"managed_identity"`, or `"dual"`. |
-| `auth.accountName` | Azure Storage account name. |
+| `auth.accountName` | The storage account the presented key opens: the server's own account (`AZURE_STORAGE_ACCOUNT_NAME`), or with a customer map, the presenting customer's own account. |
 | `endpoints.blobServiceUrl` | Base URL for blob service operations (respects Azurite overrides). |
 | `capabilities.versions` | `null` (unknown); `true`/`false` if blob versioning support is detected. |
 | `capabilities.archiveTier` | `null` (unknown); `true`/`false` if Archive tier operations are permitted. |
@@ -576,6 +605,71 @@ Use `blob-get-container-sas` to generate a write-enabled SAS URL, then upload di
 ```
 
 Then upload directly to Azure Blob Storage using the SAS token from the response — no size limits from the MCP server.
+
+---
+
+## Serving several customers (customer map)
+
+By default the server serves one storage account with one key. With `KD_CUSTOMER_MAP_FILE` set, one server also serves every customer named in a **customer map file**, each from its **own storage account**, with its secrets kept in its **own Key Vault**. Shared processing, separate data: a customer is added, frozen or removed by changing the map, with no deploy. Without the setting nothing below applies and the server behaves exactly as before (v1.5.1).
+
+### Which account a request reaches
+
+The key a request presents decides its account, and nothing else can:
+
+| Key presented | Account served | Notes |
+|---|---|---|
+| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Unchanged: for the host application's own data, such as a shared work queue. |
+| A customer's own key | That customer's own account alone | Every tool, resource, signed link (SAS), queue call and `POST /upload`. |
+| Any other key | None: HTTP 401 | Also a customer that is frozen, removed, or whose secrets cannot be read. |
+
+`store-info` (`auth.accountName`) answers the account the presented key opens, so a client can check it is talking to the right account before it calls anything else. Each customer has its own rate-limit budget.
+
+### The customer map
+
+A JSON file, usually a mounted volume. The server reads these fields of each customer and ignores the rest:
+
+```json
+{
+  "version": 1,
+  "serial": 7,
+  "customers": [
+    {
+      "id": "t_01jfz8a7k3m9q2w4e6r8t0y2u4",
+      "state": "active",
+      "vault": "https://<customer-vault-name>.vault.azure.net",
+      "secrets": { "storageServerKey": "mcp-api-key" }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The customer's id: `t_` and 26 lower-case letters and digits. Its storage account name is derived from it: `KD_CUSTOMER_STORAGE_PREFIX`, then the id's last (24 - prefix length) characters (with `kdc`, the example above is `kdc8a7k3m9q2w4e6r8t0y2u4`). |
+| `state` | `active` or `frozen`. A frozen customer is not served. |
+| `vault` | The customer's own Key Vault. No two customers may share one, nor derive the same account name. |
+| `secrets.storageServerKey` | The name of the secret in that vault holding the customer's own key to this server. A customer without it has no storage and is not served. |
+
+The map is checked whole: one wrong entry refuses the whole map. At start-up a map that fails, or a file that cannot be read, stops the server. It is then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`; a changed map is applied at once (a customer removed or frozen stops being served in the same step), while a changed map that fails its check leaves the last good map in force and is logged once. The map is not signed yet, and a map whose `serial` is lower than the last one is applied with a warning; a later release signs the map, requires serials to rise and adds its public key as a setting. Until then, protect the file as you protect the server's own settings.
+
+### Each customer's secrets
+
+From each customer's own vault the server reads two secrets with its **managed identity** (`AZURE_CLIENT_ID` for a user-assigned identity, otherwise the system-assigned one; no other credential source is tried):
+
+- the secret the map names in `secrets.storageServerKey`: the customer's own key to this server;
+- `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` (default `storage-account-key`): the customer's storage account key.
+
+Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key. A frozen customer is not served, but its key (never its account key) is still read so that no other customer can be given the same key. Keep the server's read on a frozen customer's key: a frozen key that cannot be read cannot be compared, and is logged as an error until it can.
+
+The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the tick that still leaves one reload interval and two vault timeouts before they expire (so a read always lands in time), and never used past it; only a SHA-256 digest of each customer's key is held in memory. At most `CUSTOMER_VAULT_CONCURRENCY` vaults are read at once across the server; customers whose secrets are held are read first (soonest to expire first) and customers whose reads fail last, so an unreachable vault never holds back another customer's refresh. So:
+
+- a key rotated in a vault is taken within `CUSTOMER_SECRET_CACHE_SECONDS` (the old key stops working then too);
+- to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS`);
+- a read that fails refuses that customer once what was read before expires, and is retried on every tick. It never falls back to any other account.
+
+**Refusals**, each logged once with the customer's id and a reason code: `secret_missing`, `forbidden`, `throttled`, `timeout`, `empty_secret`, `vault_error`, `weak_key` (shorter than `CUSTOMER_API_KEY_MIN_LENGTH`), `invalid_account_key` (not base64), and `duplicate_key`. No two keys may be equal: a key held by two customers (frozen ones included) opens neither, and stays refused for as long as the server runs even if one holder is later frozen or removed, so every holder must be given a new key. A customer whose key equals `MCP_API_KEY` is refused; give it a new key and rotate `MCP_API_KEY`, which keeps opening the server's own account.
+
+Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map file's location or its content. Requests to Key Vault are not traced at all (a vault's host name may name its customer); their outcome is in the log.
 
 ---
 
@@ -961,17 +1055,21 @@ azd stores environment variables in `.azure/<env-name>/.env`. Some are set autom
 azd env set MCP_API_KEY "your-strong-secret-key-here"
 ```
 
-Or generate a random key:
+Or generate a random key of 32 bytes (256 bits; see [Post-quantum review](#post-quantum-review)):
 
 **macOS / Linux:**
 ```bash
-azd env set MCP_API_KEY "$(openssl rand -base64 24)"
+azd env set MCP_API_KEY "$(openssl rand -base64 32)"
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell 5.1 or 7):**
 ```powershell
-azd env set MCP_API_KEY ([Convert]::ToBase64String((1..24 | ForEach-Object { Get-Random -Max 256 }) -as [byte[]]))
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+azd env set MCP_API_KEY ([Convert]::ToBase64String($bytes))
 ```
+
+Do not use `Get-Random` for a key: Microsoft's documentation says it "doesn't ensure cryptographically secure randomness".
 
 **Optional — use an existing Storage Account (BYOSA):**
 
@@ -1249,9 +1347,9 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `PORT` | No | `3000` | Server listen port |
-| `MCP_API_KEY` | **Yes** | — | API key for client authentication |
-| `AZURE_STORAGE_ACCOUNT_NAME` | **Yes** | — | Azure Storage account name |
-| `AZURE_STORAGE_ACCOUNT_KEY` | **Yes** | — | Azure Storage account key |
+| `MCP_API_KEY` | **Yes** | *(none)* | API key for client authentication. Generate 32 random bytes (256 bits), for example `openssl rand -base64 32`. |
+| `AZURE_STORAGE_ACCOUNT_NAME` | **Yes** | *(none)* | Azure Storage account name |
+| `AZURE_STORAGE_ACCOUNT_KEY` | **Yes** | *(none)* | Azure Storage account key |
 | `CORS_ENABLED` | No | `true` | Enable CORS headers for browser-based clients (MCP Inspector, web chat). Set `false` in production if only non-browser clients connect. |
 | `SAS_EXPIRY_HOURS` | No | `24` | Default SAS token expiry (hours) |
 | `SAS_DEFAULT_PERMISSIONS` | No | `rl` | Default SAS permissions |
@@ -1265,7 +1363,7 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `TRUST_PROXY_HOPS` | No | `0` (TLS) / `1` (no TLS) | Number of trusted reverse proxy hops for X-Forwarded-For resolution. Default is `0` when TLS is served directly (no proxy in front), `1` when behind a reverse proxy. Set `2` if behind both a CDN and Container Apps. |
 | `TLS_CERT_FILE` | No | *(unset)* | Path to a PEM-encoded TLS certificate file. When set together with `TLS_KEY_FILE`, the server starts HTTPS directly instead of plain HTTP. Supports certificate hot-reload (SIGHUP or file-watch). |
 | `TLS_KEY_FILE` | No | *(unset)* | Path to a PEM-encoded TLS private key file. Must be set together with `TLS_CERT_FILE`. |
-| `TLS_MIN_VERSION` | No | `TLSv1.3` | Minimum TLS protocol version. Accepts `TLSv1.2` or `TLSv1.3`. |
+| `TLS_MIN_VERSION` | No | `TLSv1.3` | Minimum TLS protocol version. Accepts `TLSv1.2` or `TLSv1.3`. Keep `TLSv1.3`: TLS 1.2 cannot carry hybrid post-quantum key exchange (see [Post-quantum review](#post-quantum-review)). |
 | `MAX_SESSIONS` | No | `100` | Maximum concurrent stateful MCP sessions (returns 503 when full) |
 | `SESSION_RETRY_AFTER_SECONDS` | No | `30` | Retry hint (seconds) returned in 503 session-capacity errors |
 | `SSE_KEEPALIVE_INTERVAL_MS` | No | `30000` | Interval (ms) between SSE keepalive heartbeats. Prevents Azure reverse proxy from killing idle SSE connections (~240s timeout). |
@@ -1286,10 +1384,28 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `OTEL_TRACES_SAMPLER_ARG` | *(per preset)* | Trace sampling ratio (`0.0` to `1.0`). Overrides the preset value. |
 | `OTEL_METRICS_EXPORT_INTERVAL_MS` | *(per preset)* | Metrics export interval in milliseconds. Overrides the preset value. |
 | `OTEL_SCRUB_PII` | `true` | Enable PII scrubbing on outbound spans. When `true`, blob paths, file names, SAS tokens, and query strings are stripped from telemetry. Set `false` to see full URLs in traces (not recommended for production). |
-| `OTEL_SCRUB_HMAC_KEY` | *(unset)* | When set, resource names (container, queue, table, share) in scrubbed telemetry are replaced with a deterministic 16-character HMAC hex digest. This preserves correlation across spans without revealing the actual names to the telemetry backend. Use any string as the key. |
+| `OTEL_SCRUB_HMAC_KEY` | *(unset)* | When set, resource names (container, queue, table, share) in scrubbed telemetry are replaced with a deterministic 16-character HMAC hex digest. This preserves correlation across spans without revealing the actual names to the telemetry backend. Use a key of 32 random bytes. |
 | `ENABLE_OTEL` | `false` | Bicep parameter to deploy the OTel Collector sidecar and Application Insights. |
 
 > **Note:** The Azure deployment uses `minReplicas: 1` to keep at least one replica always running, ensuring consistent response times and no cold-start connection drops. The Container App auto-scales up to 5 replicas under load (HTTP concurrency threshold: 20 requests). If you want to reduce costs in a non-production environment, you can set `minReplicas: 0` in [`infra/main.bicep`](infra/main.bicep:342), but be aware that scale-to-zero causes 10-30 second cold starts that may time out HTTP clients like Postman.
+
+### Several customers (customer map)
+
+Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#serving-several-customers-customer-map)). A value that breaks its rule stops the server at start-up, naming the setting and never the value.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KD_CUSTOMER_MAP_FILE` | *(unset: off)* | The customer map file. Set it to serve each customer in the map from its own account. |
+| `KD_CUSTOMER_STORAGE_PREFIX` | `kdc` | Prefix of each customer's storage account name (1 to 8 lower-case letters and digits). |
+| `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. |
+| `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map file read (1 MiB). |
+| `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often the map is checked for a change and due secrets are read again. |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS` plus twice `CUSTOMER_VAULT_TIMEOUT_MS`. |
+| `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
+| `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once, across the whole server. |
+| `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
+| `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. This checks length only: issue each customer's key from a cryptographic random source, 32 bytes (256 bits). |
+| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. (It is also read by the Azure SDK for the server's own account when `AZURE_USE_MANAGED_IDENTITY=true`, as before.) |
 
 ### Connection Stability (Azure Container Apps)
 
@@ -1308,6 +1424,7 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **Fail-closed authentication** -- the server returns 503 if `MCP_API_KEY` is not set in the environment; no requests are processed until a key is configured
 - **API key authentication** -- accepts `X-API-Key` header or `Authorization: Bearer` token; validated with `crypto.timingSafeEqual` for constant-time comparison to prevent timing attacks
 - **No query-param auth** -- API keys are only accepted via headers (not URLs that leak to logs)
+- **One key, one account** -- authentication chooses the request's storage account from the presented key and passes it to every tool, resource, signed link and upload; with a customer map, a customer's own key opens that customer's account alone and a key that opens no account gets 401. Customers' secrets are read from their own vaults with the server's managed identity, cached with an expiry, and only a digest of each customer's key is held
 - **Disabled tools** -- the `DISABLED_TOOLS` env var restricts tool access at runtime; disabled tools are omitted from `tools/list` and return structured `"forbidden"` errors (with `data.reason: "disabled_tool"`) when invoked via `tools/call`
 - **SSRF protection** -- `blob-upload-from-url` validates URLs before fetching: blocks loopback, link-local (Azure IMDS 169.254.169.254), private RFC 1918 ranges, non-HTTP schemes, and open redirects (`redirect: "error"`)
 - **Streaming uploads** -- `POST /upload` streams directly to Azure Blob Storage via busboy + `uploadStream` (no temp files, no full-file buffering). Capped at `MAX_UPLOAD_BYTES` (default 5 GiB); oversized files return 413 with `code: "too_large"`. Rate-limited by the same per-identity limiter as `/mcp`
@@ -1320,6 +1437,54 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **Secrets in Bicep** -- storage keys and API keys are injected as Container App secrets via `@secure()` parameters
 - **Connection string handling** -- Application Insights connection string is stored as a Container Apps secret and redacted from script output
 - **`.env` gitignored** -- credentials never enter version control
+
+### Post-quantum review
+
+Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSSL 3.5.9. Every fact below comes from the vendor's own documentation, read on Dec 27, 2026 (see [Sources](#post-quantum-review-sources)), or from a measurement made that day and labelled as one. Review it again when Microsoft publishes the roadmap update it promises for late January 2027 [S12], and when the server moves to a new Node.js major.
+
+**What a quantum computer would change.** A large enough quantum computer running Shor's algorithm would break the asymmetric cryptography behind RSA and elliptic curves, which TLS uses for key exchange and for certificates and signatures [S1]. Grover's algorithm only speeds up brute-force search, with "quadratically fewer steps" than a classical search [S17]: searching 2^256 possibilities still takes about 2^128 steps, and NIST expects AES-256 to "still be safe for a very long time" [S17]. So 256-bit symmetric keys, HMAC-SHA256 keyed with them and SHA-256 digests of them stay sound. Microsoft describes two threats [S1]: traffic recorded now and decrypted once key exchange can be broken ("harvest now, decrypt later"), which hybrid key exchange (a classical group and ML-KEM together, such as `X25519MLKEM768`) prevents; and signatures forged in real time, which needs post-quantum certificates and signing keys.
+
+**Where the server uses cryptography**
+
+| Where | What it relies on | Effect of a quantum computer | In whose control | What to do |
+|-------|-------------------|------------------------------|------------------|------------|
+| Clients to the server, when it serves TLS itself (`TLS_CERT_FILE`, `TLS_KEY_FILE`) | TLS 1.3 as the minimum by default (`TLS_MIN_VERSION`). Key exchange left to Node's default, `ecdhCurve: 'auto'` [S2], under which OpenSSL 3.5 offers and prefers `X25519MLKEM768` [S3]. The certificate's RSA or ECDSA key proves the server's identity. | A client that offers the hybrid group agrees it, so recorded traffic stays protected; a test in [`tls-server.test.ts`](tests/tls-server.test.ts) checks this for the TLS options the server starts with. A client offering only classical groups, and any TLS 1.2 connection, gets classical key exchange [S1]. A real-time forger could still impersonate the server through its certificate. | The server (version, groups); the certificate's issuer (key type) | Keep `TLS_MIN_VERSION=TLSv1.3`, the default: TLS 1.2 cannot carry post-quantum key exchange [S1]. Never pin classical groups. Move to a post-quantum certificate once certificate authorities and clients support one. |
+| Clients to Azure Container Apps ingress (the Bicep deployment) | TLS 1.2 or 1.3, terminated by the platform [S4]. The container then receives plain HTTP from the ingress (`transport: 'http'` in [`infra/main.bicep`](infra/main.bicep)). | Container Apps ingress is not among the services Microsoft lists with hybrid key exchange [S1]. | Microsoft | Nothing in the server. For hybrid key exchange on the client-facing hop now, put Azure Front Door in front of the app (hybrid by default) [S1]. Letting the server's own TLS reach clients would need TCP ingress instead of HTTP ingress, which Container Apps supports externally only in an environment with a virtual network [S4]. |
+| The server to Azure Storage and Key Vault, and to Microsoft Entra ID when it signs in without a managed identity (for example in local development) | Node's TLS client with its default groups, which offer `X25519MLKEM768` first [S3]. Azure Storage accepts TLS 1.2 and 1.3 and cannot yet require 1.3 [S5]; Key Vault accepts TLS 1.2 and 1.3 [S6]. | Measured on Dec 27, 2026 from Node 26.12.1: handshakes with a public Blob Storage endpoint and with Entra ID (`login.microsoftonline.com`) agreed TLS 1.3 with a classical group (`secp384r1`), not the hybrid group. Key Vault was not measured. Data, bearer tokens and the secrets read from Key Vault (customers' storage account keys and API keys) therefore cross these hops with classical key exchange today. | Microsoft: the server already offers the hybrid group | Nothing to change: the server agrees hybrid key exchange as soon as each endpoint offers it. Until then, rotate long-lived secrets (storage account keys, customers' keys) on a schedule, which limits what recorded traffic could reveal later. |
+| Signed links (SAS) and Shared Key requests to Azure Storage | HMAC-SHA256 over the request or link, keyed with the 512-bit storage account key [S7] [S8] [S9]. The key itself is never sent, only the signature [S8]. | Sound (symmetric). | Microsoft (algorithm); the server (expiry) | Nothing. Keep `SAS_MAX_EXPIRY_MINUTES` short: a link still travels over the TLS hops above. |
+| Microsoft Entra ID and managed identity tokens | Tokens signed by Entra ID with RS256 (RSA) [S10]. The server fetches them from the platform's local identity endpoint [S11] and presents them; it never signs or checks one. | A large quantum computer could forge RS256 tokens. | Microsoft, which now targets hybrid cryptography in critical products by the end of 2027 [S12] | Nothing in the server. |
+| Key Vault | Secrets encrypted at rest under a key hierarchy protected by FIPS-validated modules [S13]. Key Vault offers RSA, EC and AES keys, no post-quantum key type; Microsoft calls 256-bit AES keys quantum-resistant [S14]. | At rest: Microsoft's. In transit: the row above. | Microsoft | Nothing in the server. |
+| API keys (`MCP_API_KEY`, customers' keys) | `MCP_API_KEY` is compared with the presented key as SHA-256 digests, in constant time. A customer's key is matched by its SHA-256 digest; only that digest is held, in memory. No key is stored or logged. | Guessing a key happens online, against the rate limits, where Grover does not help. Anyone holding a digest could search offline; a key with 256 bits of entropy keeps that out of reach. | The operator (key strength) | Generate keys of 32 random bytes (256 bits), as the deployment examples now do. The earlier examples made 24-byte keys, and the PowerShell one used `Get-Random`, which "doesn't ensure cryptographically secure randomness" [S15]. `CUSTOMER_API_KEY_MIN_LENGTH` checks length, not randomness: issue customers' keys from a cryptographic random source, 32 bytes each. |
+| Telemetry pseudonyms (`OTEL_SCRUB_HMAC_KEY`) | HMAC-SHA256, shortened to 16 hex characters, keyed with the operator's key. | Sound if the key is strong. | The operator | Use a key of 32 random bytes. |
+| Customer map change check | SHA-256 digest of the file, used only to notice a change. | No effect. | The server | Nothing. When the map is signed (planned for a later release), sign it with ML-DSA, which `node:crypto` supports from Node.js 24.6.0 [S16], or with ML-DSA alongside a classical signature; never RSA or ECDSA alone. |
+| Anything the server signs | Nothing: the server signs nothing with RSA or ECDSA and issues no certificates or tokens. | Nothing to migrate. | The server | Keep it so. |
+
+**Findings**
+
+- Nothing in the server's control needed a code change. TLS 1.3 is the default minimum; the server sets no key exchange groups, so on Node.js 26 it offers and accepts `X25519MLKEM768` both as a server and as a client; it signs nothing with RSA or ECDSA; every symmetric use is SHA-256 or HMAC-SHA256.
+- A test now fails if a change to the TLS options the server starts with (`createTlsOptions`) stops it agreeing `X25519MLKEM768` with a default client, or stops it serving a client that offers only a classical group.
+- The deployment examples now generate 256-bit keys from a cryptographic random source.
+- Microsoft's side is not hybrid yet: Microsoft documents hybrid key exchange for Azure Front Door, App Service and Functions, and Windows [S1], not for Storage, Key Vault, Entra ID or Container Apps ingress; the handshakes measured above were classical. Authentication by RSA and elliptic-curve certificates, and Entra ID's RS256 tokens, stay classical until Microsoft and certificate authorities move.
+
+<a id="post-quantum-review-sources"></a>**Sources** (each read on Dec 27, 2026; "updated" is the date the page shows)
+
+- [S1] Microsoft Learn, [Implement TLS 1.3 with hybrid post-quantum key exchange](https://learn.microsoft.com/en-us/security/saf/foundations/tls-1-3), updated Dec 18, 2026
+- [S2] Node.js v26 documentation, [TLS](https://nodejs.org/docs/latest-v26.x/api/tls.html): `ecdhCurve`, `tls.DEFAULT_ECDH_CURVE` (`'auto'`), `tls.DEFAULT_MIN_VERSION`
+- [S3] OpenSSL, [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/): "The default TLS supported groups list has been changed to include and prefer hybrid PQC KEM groups"; Node.js 26 releases bundle OpenSSL 3.5 ([release index](https://nodejs.org/dist/index.json))
+- [S4] Microsoft Learn, [Ingress in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), updated Dec 1, 2026
+- [S5] Microsoft Learn, [Enforce a minimum required version of TLS for Azure Storage](https://learn.microsoft.com/en-us/azure/storage/common/transport-layer-security-configure-minimum-version), updated Oct 26, 2026
+- [S6] Microsoft Learn, [Secure your Azure Key Vault](https://learn.microsoft.com/en-us/azure/key-vault/general/secure-key-vault), updated Oct 6, 2026
+- [S7] Microsoft Learn, [Create a service SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas)
+- [S8] Microsoft Learn, [Authorize with Shared Key](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-shared-key), updated Dec 17, 2026
+- [S9] Microsoft Learn, [Manage storage account access keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage), updated Aug 15, 2026: "two 512-bit storage account access keys"
+- [S10] Microsoft Learn, [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens), updated Dec 17, 2026
+- [S11] Microsoft Learn, [Managed identities in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity)
+- [S12] Microsoft Trust Center, [AI-accelerated cryptographic risk](https://www.microsoft.com/en-us/trust-center/security/ai-accelerated-cryptographic-risk) (no date shown)
+- [S13] Microsoft Learn, [About Azure Key Vault secrets](https://learn.microsoft.com/en-us/azure/key-vault/secrets/about-secrets)
+- [S14] Microsoft Learn, [About keys](https://learn.microsoft.com/en-us/azure/key-vault/keys/about-keys), updated Nov 17, 2026
+- [S15] Microsoft Learn, [Get-Random](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-random), updated Jun 16, 2026
+- [S16] Node.js v26 documentation, [Crypto](https://nodejs.org/docs/latest-v26.x/api/crypto.html): "Add support for ML-DSA keys" in v24.6.0, "Add support for ML-KEM keys" in v24.7.0
+- [S17] NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs)
 
 ---
 
@@ -1373,7 +1538,7 @@ npm run test:watch
 npm run test:coverage
 ```
 
-**Test coverage:** Config, API key middleware, rate limiting, disabled-tool gating, structured errors, all 43 tools across 5 modules, all 12 resources across 4 modules, format utility (JSON/HTML/MD), OTel instrumentation bootstrap, session attribute extraction, multipart upload endpoint, OTel logger dual-output, TLS termination, PII scrubbing, and metrics utilities.
+**Test coverage:** Config, the customer map (account names, settings, map check and reload, Key Vault reads, secret expiry, refusals, and the isolation of each key's account across every tool, resource, signed link and upload), API key middleware, rate limiting, disabled-tool gating, structured errors, all 43 tools across 5 modules, all 12 resources across 4 modules, format utility (JSON/HTML/MD), OTel instrumentation bootstrap, session attribute extraction, multipart upload endpoint, OTel logger dual-output, TLS termination, PII scrubbing, and metrics utilities.
 
 ### Integration Tests (Azurite)
 
@@ -1468,18 +1633,23 @@ The script downloads the Veracode pipeline scanner JAR on first run (cached in `
 tests/
 ├── setup.ts                       # Test env bootstrap (dummy credentials)
 ├── helpers/
+│   ├── customer-fixtures.ts       # Synthetic customers, maps and an in-memory vault
 │   ├── mcp-test-harness.ts        # createTestApp(), mcpPost(), SSE parsers
 │   ├── server-process.ts          # Child-process server launcher for security tests
 │   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
 ├── config.test.ts                 # getStorageConfig singleton + env vars
 ├── instrumentation.test.ts        # OTel instrumentation bootstrap tests
 ├── server-security.test.ts        # CWE-312/798 regression (banner, rate-limit, auth)
+├── server-customer-map.test.ts    # Real server with a customer map (start-up, refusals, output)
 ├── session-attributes.test.ts     # Session attribute extraction tests
 ├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
-├── tls-server.test.ts             # TLS termination and certificate hot-reload
+├── tls-server.test.ts             # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
+├── accounts/                      # Customer map: names, settings, map, vault reads, registry
+│   └── account-isolation.test.ts  # Each key reaches its own account alone (all tools, resources, SAS, upload)
 ├── middleware/
 │   ├── api-key.test.ts            # Auth middleware (503/401/403/pass-through)
+│   ├── api-key-customers.test.ts  # Auth middleware with a customer map (account choice, 401)
 │   ├── disabled-tools.test.ts     # Disabled-tool gating tests
 │   └── rate-limit.test.ts         # Rate limiting tests
 ├── tools/                         # vi.mock Azure SDKs -> test via MCP endpoint
@@ -1489,7 +1659,7 @@ tests/
 │   ├── fileshare-tools.test.ts
 │   ├── utility-tools.test.ts
 │   └── structured-errors.test.ts  # Error mapping, SAS sanitisation, MCP integration
-├── resources/                     # vi.hoisted + vi.mock for module-scope clients
+├── resources/                     # vi.hoisted + vi.mock for the SDK clients
 │   ├── blob-resources.test.ts
 │   ├── queue-resources.test.ts
 │   ├── table-resources.test.ts
@@ -1511,6 +1681,7 @@ tests/
 └── integration/                   # Real CRUD against Azurite (gated by TEST_INTEGRATION)
     ├── blob-integration.test.ts               # Blob CRUD + head + set-tier + versioned reads
     ├── queue-integration.test.ts              # Queue CRUD + update-message + renew-lease
+    ├── routes-integration.test.ts             # The /mcp and /upload routes as mounted (no map)
     ├── table-integration.test.ts              # Table CRUD smoke test
     ├── telemetry-scrub-integration.test.ts    # OTel span scrubbing with real undici
     └── upload-integration.test.ts             # Streaming upload via POST /upload (large tests gated)

@@ -26,10 +26,10 @@
 
 This is an MCP (Model Context Protocol) server exposing **43 tools** and **12 resources** for Azure Storage (Blob, Queue, Table, File Share) over HTTP. It is built with:
 
-- **Runtime:** Node.js 26+ (ESM), TypeScript 6.x
+- **Runtime:** Node.js 26+ (ESM), TypeScript 7.x
 - **Framework:** Express 5.x with MCP SDK (`@modelcontextprotocol/sdk`)
 - **Azure SDK:** `@azure/storage-blob`, `@azure/storage-queue`, `@azure/data-tables`, `@azure/storage-file-share`
-- **Observability:** OpenTelemetry v3 (api 1.10+, sdk-node 0.302+), optional OTel Collector sidecar
+- **Observability:** OpenTelemetry v3 (api 1.10+, sdk-node 0.303+), optional OTel Collector sidecar
 - **Testing:** Vitest 5.x with `vi.mock` for Azure SDKs, supertest for HTTP, Azurite for integration
 - **Deployment:** Azure Container Apps via Bicep IaC + `azd` CLI
 
@@ -44,8 +44,10 @@ Client (Claude/RooCode/Copilot/Postman)
    POST /upload (multipart file upload)
    |
 Express.js + Helmet + Rate Limiting + API Key Auth
+   |   (the presented key chooses the request's storage account:
+   |    the server's own, or with a customer map a customer's own)
    |
-McpServer (stateless per-request)
+McpServer (stateless per-request, registered for that account alone)
    |
    +-- tools/blob-tools.ts      (14 tools)
    +-- tools/queue-tools.ts     ( 8 tools)
@@ -66,9 +68,12 @@ Azure Storage SDK
 | `src/tools/` | Tool implementations -- one file per storage service + utilities |
 | `src/utils/` | Shared helpers (errors, formatting, security, metrics, TLS, PII scrubbing) |
 | `src/resources/` | MCP resources (read-only, URI-addressed data) |
-| `src/middleware/` | Express middleware (API key auth) |
-| `src/config.ts` | Singleton storage config from env vars |
-| `src/server.ts` | Express app, MCP transport, upload endpoint |
+| `src/middleware/` | Express middleware (API key auth, which chooses the request's account) |
+| `src/accounts/` | Several customers' accounts: customer map, Key Vault reads, the request's account |
+| `src/config.ts` | Singleton storage config from env vars, per-account helpers |
+| `src/mcp-server.ts` | Per-request MCP server and the POST /mcp handler |
+| `src/upload-route.ts` | POST /upload streaming route |
+| `src/server.ts` | Express app composition, rate limits, startup, shutdown |
 | `src/instrumentation.cjs` | OTel SDK bootstrap (loaded via `--require`) |
 | `tests/` | Unit tests (vi.mock Azure SDKs) + integration (Azurite) |
 | `infra/` | Bicep IaC for Azure Container Apps |
@@ -80,6 +85,10 @@ Azure Storage SDK
 ### Tool Registration
 
 Tools are registered via `server.tool(name, description, zodSchema, handler)`. Each handler receives validated parameters and returns `formatResponse(data, format, label)`.
+
+### The Request's Account
+
+Every `register*Tools(server, config)` and `register*Resources(server, config)` receives the request's account configuration, chosen by the API key middleware from the presented key (`src/accounts/request-account.ts`). Build every SDK client, credential and signed link from that `config`; never read `getStorageConfig()` in a tool, resource or route, or a customer's request could reach the server's own account. `tests/accounts/account-isolation.test.ts` checks every tool and resource for this.
 
 ### Structured Errors
 

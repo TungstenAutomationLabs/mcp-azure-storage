@@ -27,6 +27,7 @@ import {
   InMemorySpanExporter,
   ReadableSpan,
 } from "@opentelemetry/sdk-trace";
+import { trace } from "@opentelemetry/api";
 import { UndiciInstrumentation } from "@opentelemetry/instrumentation-undici";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import {
@@ -143,10 +144,12 @@ describe.skipIf(SKIP)("telemetry scrubbing integration (Azurite)", () => {
       },
     });
 
+    // OTel v3: span processors take an options object, and the provider has
+    // no register(); it is set as the global provider through the API.
     provider = new TracerProvider({
-      spanProcessors: [new SimpleSpanProcessor(exporter)],
+      spanProcessors: [new SimpleSpanProcessor({ exporter })],
     });
-    provider.register();
+    trace.setGlobalTracerProvider(provider);
 
     registerInstrumentations({
       tracerProvider: provider,
@@ -190,6 +193,7 @@ describe.skipIf(SKIP)("telemetry scrubbing integration (Azurite)", () => {
 
     // Tear down OTel
     await provider.shutdown();
+    trace.disable();
   });
 
   /**

@@ -79,6 +79,9 @@ export interface StorageConfig {
   fileServiceUrl?: string;
 }
 
+/** The storage services the server reaches, each with its own endpoint. */
+export type StorageService = "blob" | "queue" | "table" | "file";
+
 /** Cached singleton — populated on first call to getStorageConfig(). */
 let _config: StorageConfig | null = null;
 
@@ -171,16 +174,64 @@ export function getStorageConfig(): StorageConfig {
 }
 
 /**
+ * The configuration of one customer's own storage account, for the requests
+ * that present that customer's key (src/accounts/). Only the server-wide SAS
+ * settings are taken from `base`; the account, its key and its endpoints are
+ * the customer's alone. The server's endpoint overrides (AZURE_*_SERVICE_URL)
+ * name the server's own account, so they are never carried over, and a
+ * customer's account is always reached with its own shared key.
+ *
+ * @param base        - The server's own configuration (for the SAS settings).
+ * @param accountName - The customer's storage account name.
+ * @param accountKey  - The customer's storage account key.
+ * @returns A frozen StorageConfig for that account alone.
+ */
+export function customerStorageConfig(
+  base: StorageConfig,
+  accountName: string,
+  accountKey: string,
+): StorageConfig {
+  return Object.freeze({
+    accountName,
+    accountKey,
+    useManagedIdentity: false,
+    sasExpiryHours: base.sasExpiryHours,
+    sasDefaultPermissions: base.sasDefaultPermissions,
+    sasMaxExpiryMinutes: base.sasMaxExpiryMinutes,
+    sasProtocol: base.sasProtocol,
+  });
+}
+
+/**
+ * The service URL of `service` for the account `config` names: the
+ * configured override (AZURE_<SERVICE>_SERVICE_URL, for Azurite or a custom
+ * domain) when there is one, else `https://<account>.<service>.core.windows.net`.
+ *
+ * @param config  - The account's configuration.
+ * @param service - Which storage service.
+ * @returns The service URL, exactly as configured or derived.
+ */
+export function getServiceUrl(config: StorageConfig, service: StorageService): string {
+  const overrides: Record<StorageService, string | undefined> = {
+    blob: config.blobServiceUrl,
+    queue: config.queueServiceUrl,
+    table: config.tableServiceUrl,
+    file: config.fileServiceUrl,
+  };
+  return overrides[service] || `https://${config.accountName}.${service}.core.windows.net`;
+}
+
+/**
  * Check whether a shared key is available for SAS token generation.
  *
  * SAS tokens require a `StorageSharedKeyCredential`. When running in
  * managed-identity-only mode (no key), SAS tools must use User Delegation
  * SAS or return a clear error.
  *
- * @returns `true` if `AZURE_STORAGE_ACCOUNT_KEY` is set and non-empty.
+ * @param config - The account's configuration (the request's account).
+ * @returns `true` if the account has a non-empty shared key.
  */
-export function hasSharedKey(): boolean {
-  const config = getStorageConfig();
+export function hasSharedKey(config: StorageConfig): boolean {
   return config.accountKey.length > 0;
 }
 
@@ -188,10 +239,10 @@ export function hasSharedKey(): boolean {
  * Return a `StorageSharedKeyCredential` for operations that require it
  * (SAS token generation, Azurite connections, etc.).
  *
+ * @param config - The account's configuration (the request's account).
  * @throws {Error} If no shared key is available (managed-identity-only mode).
  */
-export function getSharedKeyCredential(): StorageSharedKeyCredential {
-  const config = getStorageConfig();
+export function getSharedKeyCredential(config: StorageConfig): StorageSharedKeyCredential {
   if (!config.accountKey) {
     throw new Error(
       "Shared key not available. SAS token generation requires AZURE_STORAGE_ACCOUNT_KEY. " +
@@ -212,11 +263,12 @@ export function getSharedKeyCredential(): StorageSharedKeyCredential {
  * The returned credential is suitable for constructing any Azure Storage
  * SDK client (BlobServiceClient, QueueServiceClient, etc.).
  *
+ * @param config - The account's configuration (the request's account).
  * @returns A credential object accepted by Azure Storage SDK clients.
  */
-export async function getCredential(): Promise<StorageSharedKeyCredential | TokenCredential> {
-  const config = getStorageConfig();
-
+export async function getCredential(
+  config: StorageConfig,
+): Promise<StorageSharedKeyCredential | TokenCredential> {
   if (config.useManagedIdentity) {
     // Dynamic import to avoid pulling in @azure/identity when not needed.
     // This package is already a dependency in package.json.
@@ -250,16 +302,17 @@ export interface ResolvedSasExpiry {
  * Throws an InvalidArgumentError if the resolved value exceeds
  * `SAS_MAX_EXPIRY_MINUTES` or is less than 1.
  *
+ * @param config        - The request's account configuration (its SAS settings).
  * @param expiryMinutes - Optional expiry in minutes (takes precedence).
  * @param expiryHours   - Optional expiry in hours (fallback).
  * @returns Resolved minutes and absolute expiry Date.
  * @throws {Error} (name: InvalidArgumentError) if out of bounds.
  */
 export function resolveSasExpiry(
+  config: StorageConfig,
   expiryMinutes?: number,
   expiryHours?: number,
 ): ResolvedSasExpiry {
-  const config = getStorageConfig();
   const ceiling = config.sasMaxExpiryMinutes;
 
   let minutes: number;
@@ -303,10 +356,10 @@ export function resolveSasExpiry(
 /**
  * Map the configured SAS protocol to the Azure SDK `SASProtocol` enum.
  *
+ * @param config - The request's account configuration (its SAS settings).
  * @returns `SASProtocol.Https` or `SASProtocol.HttpsAndHttp`.
  */
-export function getSasProtocol(): SASProtocol {
-  const config = getStorageConfig();
+export function getSasProtocol(config: StorageConfig): SASProtocol {
   return config.sasProtocol === "https,http"
     ? SASProtocol.HttpsAndHttp
     : SASProtocol.Https;
@@ -366,15 +419,12 @@ export function validateContainerPermissions(permissions: string): ContainerSASP
  * When `AZURE_BLOB_SERVICE_URL` is set (e.g. for Azurite), returns that URL.
  * Otherwise constructs the standard `https://<accountName>.blob.core.windows.net`.
  *
+ * @param config - The account's configuration (the request's account).
  * @returns The blob service base URL (no trailing slash).
  */
-export function getBlobServiceBaseUrl(): string {
-  const config = getStorageConfig();
-  if (config.blobServiceUrl) {
-    // Remove trailing slash if present for consistent URL composition
-    return config.blobServiceUrl.replace(/\/+$/, "");
-  }
-  return `https://${config.accountName}.blob.core.windows.net`;
+export function getBlobServiceBaseUrl(config: StorageConfig): string {
+  // Remove trailing slash if present for consistent URL composition
+  return getServiceUrl(config, "blob").replace(/\/+$/, "");
 }
 
 /**

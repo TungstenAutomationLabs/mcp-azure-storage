@@ -111,12 +111,12 @@ import {
   extractToolsList,
 } from "../helpers/mcp-test-harness.js";
 import { registerBlobTools } from "../../src/tools/blob-tools.js";
-import { _resetConfigForTesting } from "../../src/config.js";
+import { _resetConfigForTesting, getStorageConfig } from "../../src/config.js";
 import { generateBlobSASQueryParameters } from "@azure/storage-blob";
 import { KNOWN_TOOLS } from "../../src/utils/metrics.js";
 
 function createBlobTestApp() {
-  return createTestApp((server) => registerBlobTools(server));
+  return createTestApp((server) => registerBlobTools(server, getStorageConfig()));
 }
 
 describe("blob-tools", () => {

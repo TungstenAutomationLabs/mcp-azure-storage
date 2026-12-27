@@ -8,7 +8,7 @@
  */
 
 import express, { Request, Response, NextFunction } from "express";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import crypto from "crypto";
 import supertest from "supertest";
 

@@ -170,12 +170,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
 
-      const { _resetConfigForTesting, hasSharedKey } = await import(
+      const { _resetConfigForTesting, hasSharedKey, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(hasSharedKey()).toBe(true);
+      expect(hasSharedKey(getStorageConfig())).toBe(true);
     });
 
     it("returns false in managed-identity-only mode (no key)", async () => {
@@ -183,12 +183,12 @@ describe("config", () => {
       process.env.AZURE_USE_MANAGED_IDENTITY = "true";
       delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
 
-      const { _resetConfigForTesting, hasSharedKey } = await import(
+      const { _resetConfigForTesting, hasSharedKey, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(hasSharedKey()).toBe(false);
+      expect(hasSharedKey(getStorageConfig())).toBe(false);
     });
   });
 
@@ -199,12 +199,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
 
-      const { _resetConfigForTesting, getSharedKeyCredential } = await import(
+      const { _resetConfigForTesting, getSharedKeyCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = getSharedKeyCredential();
+      const cred = getSharedKeyCredential(getStorageConfig());
       expect(cred).toBeDefined();
       expect(cred.accountName).toBe("myaccount");
     });
@@ -214,12 +214,12 @@ describe("config", () => {
       process.env.AZURE_USE_MANAGED_IDENTITY = "true";
       delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
 
-      const { _resetConfigForTesting, getSharedKeyCredential } = await import(
+      const { _resetConfigForTesting, getSharedKeyCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      expect(() => getSharedKeyCredential()).toThrow(
+      expect(() => getSharedKeyCredential(getStorageConfig())).toThrow(
         "Shared key not available"
       );
     });
@@ -233,12 +233,12 @@ describe("config", () => {
       process.env.AZURE_STORAGE_ACCOUNT_KEY = "bXlrZXk=";
       delete process.env.AZURE_USE_MANAGED_IDENTITY;
 
-      const { _resetConfigForTesting, getCredential } = await import(
+      const { _resetConfigForTesting, getCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = await getCredential();
+      const cred = await getCredential(getStorageConfig());
       // StorageSharedKeyCredential exposes accountName
       expect((cred as any).accountName).toBe("myaccount");
     });
@@ -256,16 +256,42 @@ describe("config", () => {
         DefaultAzureCredential: mockDefaultAzureCredential,
       }));
 
-      const { _resetConfigForTesting, getCredential } = await import(
+      const { _resetConfigForTesting, getCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
       _resetConfigForTesting();
 
-      const cred = await getCredential();
+      const cred = await getCredential(getStorageConfig());
       expect((cred as any)._isMockCredential).toBe(true);
       expect(mockDefaultAzureCredential).toHaveBeenCalledTimes(1);
 
       vi.doUnmock("@azure/identity");
+    });
+  });
+  // ── customerStorageConfig ────────────────────────────────────────────────
+
+  describe("customerStorageConfig", () => {
+    it("reaches a customer's account with its own key, even when the server uses managed identity", async () => {
+      process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
+      process.env.AZURE_USE_MANAGED_IDENTITY = "true";
+      process.env.AZURE_BLOB_SERVICE_URL = "http://127.0.0.1:10000/myaccount";
+      delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
+
+      const { _resetConfigForTesting, getStorageConfig, customerStorageConfig, getCredential, getServiceUrl } =
+        await import("../src/config.js");
+      _resetConfigForTesting();
+
+      const key = Buffer.from("synthetic customer account key").toString("base64");
+      const customer = customerStorageConfig(getStorageConfig(), "kdccustomeraccount", key);
+      const cred = (await getCredential(customer)) as { accountName: string; computeHMACSHA256(s: string): string };
+      const { createHmac } = await import("node:crypto");
+      expect(cred.accountName).toBe("kdccustomeraccount");
+      expect(cred.computeHMACSHA256("probe")).toBe(
+        createHmac("sha256", Buffer.from(key, "base64")).update("probe", "utf8").digest("base64"),
+      );
+      // The server's endpoint override names the server's account, never the customer's.
+      expect(getServiceUrl(customer, "blob")).toBe("https://kdccustomeraccount.blob.core.windows.net");
+      expect(getServiceUrl(getStorageConfig(), "blob")).toBe("http://127.0.0.1:10000/myaccount");
     });
   });
 });

@@ -29,6 +29,17 @@ import {
 const HAS_OPENSSL = isOpensslAvailable();
 
 /**
+ * Whether the OpenSSL Node.js runs on offers hybrid post-quantum key exchange
+ * by default (OpenSSL 3.5 or later; every official Node.js 26 build bundles
+ * 3.5). A Node.js linked to an older system OpenSSL skips that test.
+ */
+function nodeOpensslAtLeast(major: number, minor: number): boolean {
+  const [maj, min] = process.versions.openssl.split(".").map((part) => parseInt(part, 10));
+  return maj > major || (maj === major && min >= minor);
+}
+const HAS_HYBRID_KEY_EXCHANGE = nodeOpensslAtLeast(3, 5);
+
+/**
  * Make an HTTPS GET request with self-signed certificate support.
  *
  * @returns The response body as a string and the status code.
@@ -234,6 +245,80 @@ describe.skipIf(!HAS_OPENSSL)("TLS server integration", () => {
     });
 
     await expect(failPromise).resolves.toBeUndefined();
+  }, 10_000);
+});
+
+// ---------------------------------------------------------------------------
+// Key exchange (post-quantum review)
+// ---------------------------------------------------------------------------
+
+/** What a TLS handshake agreed: protocol and key exchange group. */
+interface Handshake {
+  protocol: string | null;
+  group: string | undefined;
+}
+
+/**
+ * Complete a TLS handshake with the given client options and report the
+ * protocol and key exchange group the two sides agreed.
+ */
+function handshake(port: number, options: tls.ConnectionOptions = {}): Promise<Handshake> {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect(
+      { host: "127.0.0.1", port, rejectUnauthorized: false, ...options },
+      () => {
+        const result = {
+          protocol: socket.getProtocol(),
+          group: socket.getEphemeralKeyInfo()?.name,
+        };
+        socket.end();
+        resolve(result);
+      },
+    );
+    socket.on("error", reject);
+    socket.setTimeout(3000, () => {
+      socket.destroy(new Error("TLS handshake timed out"));
+    });
+  });
+}
+
+describe.skipIf(!HAS_OPENSSL)("TLS key exchange", () => {
+  let testCert: TestCertificate;
+  let server: https.Server | null = null;
+
+  beforeAll(() => {
+    testCert = generateTestCertificate({ cn: "localhost" });
+  });
+
+  afterAll(() => {
+    cleanupTestCertificate(testCert.tmpDir);
+  });
+
+  afterEach(async () => {
+    await closeServer(server);
+    server = null;
+  });
+
+  // The server sets no key exchange groups, so Node's default ('auto') leaves
+  // the choice to its bundled OpenSSL, which from 3.5 offers and prefers the
+  // hybrid group X25519MLKEM768. This fails if a change pins classical groups.
+  // (getEphemeralKeyInfo() reports the hybrid group's name on Node.js 26.)
+  it.skipIf(!HAS_HYBRID_KEY_EXCHANGE)("agrees hybrid post-quantum key exchange (X25519MLKEM768) with a default client", async () => {
+    const result = await startTestHttpsServer(testCert.certPath, testCert.keyPath);
+    server = result.server;
+
+    const agreed = await handshake(result.port);
+    expect(agreed.protocol).toBe("TLSv1.3");
+    expect(agreed.group).toBe("X25519MLKEM768");
+  }, 10_000);
+
+  it("still serves a client that offers only a classical group", async () => {
+    const result = await startTestHttpsServer(testCert.certPath, testCert.keyPath);
+    server = result.server;
+
+    const agreed = await handshake(result.port, { ecdhCurve: "X25519" });
+    expect(agreed.protocol).toBe("TLSv1.3");
+    expect(agreed.group).toBe("X25519");
   }, 10_000);
 });
 

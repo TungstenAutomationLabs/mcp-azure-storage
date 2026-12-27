@@ -29,7 +29,7 @@ import {
   QueueServiceClient,
   StorageSharedKeyCredential,
 } from "@azure/storage-queue";
-import { getStorageConfig } from "../config.js";
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /** Azure Queue message body limit: 64 KiB. */
 const MAX_MESSAGE_BYTES = 65_536;
@@ -73,18 +73,18 @@ function tooLargeError(message: string, maxBytes: number): Error {
  *
  * Creates a singleton QueueServiceClient that reuses the internal HTTP
  * connection pool across all tool invocations.
+ *
+ * @param server - The MCP server to register on.
+ * @param config - The request's storage account: every queue call of these
+ *   tools is made for this account alone.
  */
-export function registerQueueTools(server: McpServer): void {
-  const config = getStorageConfig();
-
+export function registerQueueTools(server: McpServer, config: StorageConfig): void {
   // Singleton client — shared across all queue tool calls for connection reuse.
   const credential = new StorageSharedKeyCredential(
     config.accountName,
     config.accountKey
   );
-  const queueServiceUrl =
-    config.queueServiceUrl || `https://${config.accountName}.queue.core.windows.net`;
-  const queueServiceClient = new QueueServiceClient(queueServiceUrl, credential);
+  const queueServiceClient = new QueueServiceClient(getServiceUrl(config, "queue"), credential);
 
   // ── QUEUE MANAGEMENT ─────────────────────────────────────────────────────
 

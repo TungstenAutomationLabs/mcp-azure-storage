@@ -45,9 +45,10 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerFileShareResources } from "../../src/resources/fileshare-resources.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createFileShareResourceApp() {
-  return createTestApp((server) => registerFileShareResources(server));
+  return createTestApp((server) => registerFileShareResources(server, getStorageConfig()));
 }
 
 describe("fileshare-resources", () => {

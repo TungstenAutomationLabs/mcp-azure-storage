@@ -66,9 +66,10 @@ import {
   extractToolsList,
 } from "../helpers/mcp-test-harness.js";
 import { registerFileShareTools } from "../../src/tools/fileshare-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 
 function createFileShareTestApp() {
-  return createTestApp((server) => registerFileShareTools(server));
+  return createTestApp((server) => registerFileShareTools(server, getStorageConfig()));
 }
 
 describe("fileshare-tools", () => {

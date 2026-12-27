@@ -85,6 +85,23 @@ describe("buildStartupBanner", () => {
   });
 });
 
+describe("buildStartupBanner with a customer map", () => {
+  it("prints no customer line without a map (output as before)", () => {
+    expect(buildStartupBanner(base).join("\n")).not.toContain("Customers");
+    expect(buildStartupBanner({ ...base, customerMapCustomers: null }).join("\n")).not.toContain("Customers");
+  });
+
+  it("prints the number of customers the map names, and nothing from the map", () => {
+    const text = buildStartupBanner({ ...base, customerMapCustomers: 3 }).join("\n");
+    expect(text).toContain("Customers    : ENABLED (customer map, 3 customers; each key opens its own account)");
+  });
+
+  it("prints invalid for a count that is not a safe integer", () => {
+    const text = buildStartupBanner({ ...base, customerMapCustomers: Number.NaN }).join("\n");
+    expect(text).toContain("customer map, invalid customers");
+  });
+});
+
 describe("toSafeInteger", () => {
   it("accepts safe integers and digit strings only", () => {
     expect(toSafeInteger(3)).toBe(3);

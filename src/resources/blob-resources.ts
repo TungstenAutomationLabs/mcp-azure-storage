@@ -16,14 +16,7 @@
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { BlobServiceClient, StorageSharedKeyCredential } from "@azure/storage-blob";
-import { getStorageConfig } from "../config.js";
-
-// ── Singleton Blob Service Client ──────────────────────────────
-const config = getStorageConfig();
-const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
-const blobServiceUrl =
-  config.blobServiceUrl || `https://${config.accountName}.blob.core.windows.net`;
-const blobServiceClient = new BlobServiceClient(blobServiceUrl, credential);
+import { type StorageConfig, getServiceUrl } from "../config.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -35,8 +28,13 @@ const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
  * Registers all Blob Storage MCP resources on the given server instance.
  *
  * @param server - The McpServer to register resources on.
+ * @param config - The request's storage account: every read is made for
+ *   this account alone.
  */
-export function registerBlobResources(server: McpServer): void {
+export function registerBlobResources(server: McpServer, config: StorageConfig): void {
+  const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
+  const blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), credential);
+
   // ── 1. List Containers (static resource) ───────────────────
   server.resource(
     "blob-containers",

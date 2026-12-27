@@ -23,6 +23,7 @@ import {
   extractResourceContents,
 } from "../helpers/mcp-test-harness.js";
 import { registerBlobTools } from "../../src/tools/blob-tools.js";
+import { getStorageConfig } from "../../src/config.js";
 import { registerBlobResources } from "../../src/resources/blob-resources.js";
 
 const SKIP = !process.env.TEST_INTEGRATION;
@@ -44,8 +45,8 @@ describe.skipIf(SKIP)("blob-tools integration (Azurite)", () => {
     blobServiceClient = new BlobServiceClient(url, credential);
 
     app = createTestApp((server) => {
-      registerBlobTools(server);
-      registerBlobResources(server);
+      registerBlobTools(server, getStorageConfig());
+      registerBlobResources(server, getStorageConfig());
     });
   });
 

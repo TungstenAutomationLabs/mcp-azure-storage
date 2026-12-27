@@ -54,6 +54,7 @@ import {
 } from "../helpers/mcp-test-harness.js";
 import { wrapToolErrorHandler, sanitizeMessage, mapRestError } from "../../src/utils/errors.js";
 import type { StructuredError } from "../../src/utils/errors.js";
+import { getStorageConfig } from "../../src/config.js";
 
 // ── Helper: create a test app with a throwing tool ──────────────────────────
 
@@ -613,7 +614,7 @@ describe("structured-errors", () => {
       app.post("/mcp", async (req, res) => {
         const mcpServer = new McpServer({ name: "success-test", version: "1.0.0" });
         wrapToolErrorHandler(mcpServer);
-        registerBlobTools(mcpServer);
+        registerBlobTools(mcpServer, getStorageConfig());
 
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         try {

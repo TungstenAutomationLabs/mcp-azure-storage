@@ -42,6 +42,11 @@ export interface StartupBannerOptions {
   disabledKnownTools: readonly string[];
   /** DISABLED_TOOLS entries that match no tool (reported as a warning). */
   disabledUnknownCount: number;
+  /**
+   * How many customers the customer map names, when KD_CUSTOMER_MAP_FILE is
+   * set; omitted or null without a map (no line is printed, as before).
+   */
+  customerMapCustomers?: number | null;
 }
 
 /**
@@ -97,6 +102,9 @@ export function buildStartupBanner(o: StartupBannerOptions): string[] {
     `   JSON limit   : ${mib(o.maxJsonBodyBytes)}mb`,
     `   Upload limit : ${mib(o.maxUploadBytes)}mb (streaming to Azure)`,
   );
+  if (o.customerMapCustomers !== undefined && o.customerMapCustomers !== null) {
+    lines.push(`   Customers    : ENABLED (customer map, ${int(o.customerMapCustomers)} customers; each key opens its own account)`);
+  }
   const unknownCount = toSafeInteger(o.disabledUnknownCount) ?? 0;
   if (o.disabledKnownTools.length > 0 || unknownCount > 0) {
     const unknown = unknownCount > 0
