@@ -15,8 +15,9 @@
  *    storage and is not served.
  *
  * The map is checked whole: one wrong entry refuses the whole map, so a
- * partial list is never served. No two customers share an id or a vault.
- * Messages name the field and the rule, never a value from the file.
+ * partial list is never served. No two customers share an id, a vault or a
+ * derived storage account name. Messages name the field and the rule, never a
+ * value from the file.
  *
  * Unsigned for now: the file is trusted as the deployment that mounts it is.
  * A signature check arrives with a later release, with its public key as a
@@ -26,7 +27,7 @@
  */
 
 import { z } from "zod";
-import { CUSTOMER_ID_PATTERN } from "./customer-account-name.js";
+import { CUSTOMER_ID_PATTERN, customerStorageAccountName } from "./customer-account-name.js";
 import { SECRET_NAME_PATTERN } from "./customer-settings.js";
 
 /** A Key Vault's address: https, its name (3 to 24), then `.vault.azure.net`. */
@@ -82,12 +83,14 @@ function problemsOf(error: z.ZodError): string {
 /**
  * Check a map's text, whole.
  *
- * @param text         - The map file's text.
- * @param maxCustomers - The most customers a map may name.
+ * @param text          - The map file's text.
+ * @param maxCustomers  - The most customers a map may name.
+ * @param storagePrefix - The customer storage prefix (KD_CUSTOMER_STORAGE_PREFIX),
+ *   to check that no two customers derive the same account name.
  * @returns The checked map.
  * @throws {CustomerMapError} On anything wrong.
  */
-export function parseCustomerMap(text: string, maxCustomers: number): CustomerMap {
+export function parseCustomerMap(text: string, maxCustomers: number, storagePrefix: string): CustomerMap {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -105,13 +108,20 @@ export function parseCustomerMap(text: string, maxCustomers: number): CustomerMa
 
   const ids = new Set<string>();
   const vaults = new Set<string>();
+  const accounts = new Set<string>();
   const checked: MappedCustomer[] = [];
   for (const [index, customer] of customers.entries()) {
     const vault = customer.vault.replace(/\/+$/, "").toLowerCase();
     if (ids.has(customer.id)) throw new CustomerMapError(`customers.${index}.id: named twice`);
     if (vaults.has(vault)) throw new CustomerMapError(`customers.${index}.vault: another customer's vault`);
+    // Two ids that end alike would derive one account: two customers' data in it.
+    const account = customerStorageAccountName(storagePrefix, customer.id);
+    if (accounts.has(account)) {
+      throw new CustomerMapError(`customers.${index}.id: derives another customer's storage account name`);
+    }
     ids.add(customer.id);
     vaults.add(vault);
+    accounts.add(account);
     checked.push(Object.freeze({
       id: customer.id,
       state: customer.state,

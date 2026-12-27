@@ -1,21 +1,25 @@
 /**
  * Reading the customer map file, and reloading it when it changes.
  *
- * The file is read whole, at most `CUSTOMER_MAP_MAX_BYTES`, and must be a
- * regular file. It is checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`
- * by comparing a digest of its content, which also catches a mounted volume
- * whose file is swapped by a link change. A changed map is checked whole
- * before it is applied; a map that fails the check, or a file that cannot be
- * read, leaves the last good map in force and is logged once (the problem's
- * field and rule, never the file's location or content). Each tick also reads
- * again the customer secrets that are about to expire.
+ * The file must be a regular file and is read through one open handle, at
+ * most `CUSTOMER_MAP_MAX_BYTES` (a file that grows while it is read is
+ * refused, never read whole). It is checked for a change every
+ * `CUSTOMER_MAP_RELOAD_SECONDS` by comparing a digest of its content, which
+ * also catches a mounted volume whose file is swapped by a link change. A
+ * changed map is checked whole before it is applied; a map that fails the
+ * check, or a file that cannot be read, leaves the last good map in force and
+ * is logged once (the problem's field and rule, never the file's location or
+ * content). Each tick also reads again the customer secrets that are due.
+ *
+ * A map whose serial is lower than the one applied is applied, with a
+ * warning: this release does not yet require serials to rise (a later
+ * release, which signs the map, does).
  *
  * @module accounts/customer-map-file
  */
 
 import crypto from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { info, warn } from "../utils/otel-logger.js";
 import { CustomerMapError, parseCustomerMap, type CustomerMap } from "./customer-map.js";
@@ -25,42 +29,59 @@ import type { CustomerSettings } from "./customer-settings.js";
 const UNREADABLE = "KD_CUSTOMER_MAP_FILE cannot be read: it is not there, or not a regular file";
 const TOO_LARGE = "the file is larger than CUSTOMER_MAP_MAX_BYTES";
 
-/** Read the map file's text at start-up. */
-export function readCustomerMapFileSync(file: string, maxBytes: number): string {
-  const path = resolve(file);
-  let text: Buffer;
-  try {
-    const st = statSync(path);
-    if (!st.isFile()) throw new Error("not a file");
-    if (st.size > maxBytes) throw new CustomerMapError(TOO_LARGE);
-    text = readFileSync(path);
-  } catch (err: unknown) {
-    throw err instanceof CustomerMapError ? err : new CustomerMapError(UNREADABLE);
-  }
-  if (text.length > maxBytes) throw new CustomerMapError(TOO_LARGE);
-  return text.toString("utf8");
-}
+/** The size of each read from the map file. */
+const READ_CHUNK_BYTES = 65_536;
 
-/** Read the map file's text on a reload tick. */
-export async function readCustomerMapFile(file: string, maxBytes: number): Promise<string> {
-  const path = resolve(file);
-  let text: Buffer;
+/**
+ * Read the map file's text, at most `maxBytes`, through one open handle.
+ *
+ * @throws {CustomerMapError} When it is missing, not a regular file, or larger than `maxBytes`.
+ */
+export function readCustomerMapFile(file: string, maxBytes: number): string {
+  let fd: number;
   try {
-    const st = await stat(path);
-    if (!st.isFile()) throw new Error("not a file");
-    if (st.size > maxBytes) throw new CustomerMapError(TOO_LARGE);
-    text = await readFile(path);
-  } catch (err: unknown) {
-    throw err instanceof CustomerMapError ? err : new CustomerMapError(UNREADABLE);
+    fd = openSync(resolve(file), "r");
+  } catch {
+    throw new CustomerMapError(UNREADABLE);
   }
-  if (text.length > maxBytes) throw new CustomerMapError(TOO_LARGE);
-  return text.toString("utf8");
+  try {
+    let regular: boolean;
+    let size: number;
+    try {
+      const st = fstatSync(fd);
+      regular = st.isFile();
+      size = st.size;
+    } catch {
+      throw new CustomerMapError(UNREADABLE);
+    }
+    if (!regular) throw new CustomerMapError(UNREADABLE);
+    if (size > maxBytes) throw new CustomerMapError(TOO_LARGE);
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+      let n: number;
+      try {
+        n = readSync(fd, chunk, 0, chunk.length, null);
+      } catch {
+        throw new CustomerMapError(UNREADABLE);
+      }
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) throw new CustomerMapError(TOO_LARGE);
+      chunks.push(chunk.subarray(0, n));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Read and check the map at start-up; throws `CustomerMapError` so the server does not start. */
 export function loadCustomerMap(settings: CustomerSettings): { map: CustomerMap; text: string } {
-  const text = readCustomerMapFileSync(settings.mapFile, settings.mapMaxBytes);
-  return { map: parseCustomerMap(text, settings.maxCustomers), text };
+  const text = readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
+  return { map: parseCustomerMap(text, settings.maxCustomers, settings.storagePrefix), text };
 }
 
 /** The reload loop's handle. */
@@ -86,17 +107,17 @@ function problemOf(err: unknown): string {
  *
  * @param settings    - The customer map settings.
  * @param registry    - The registry to apply maps to.
- * @param initialText - The text of the map applied at start-up.
+ * @param initial     - The map applied at start-up, and its text.
  */
 export function watchCustomerMap(
   settings: CustomerSettings,
   registry: CustomerRegistry,
-  initialText: string,
+  initial: { map: CustomerMap; text: string },
 ): CustomerMapWatcher {
-  let applied = digestOf(initialText);
+  let applied = digestOf(initial.text);
+  let appliedSerial = initial.map.serial;
   let refused: string | null = null;
   let lastProblem: string | null = null;
-  let running = false;
 
   function report(problem: string): void {
     if (problem === lastProblem) return;
@@ -104,44 +125,51 @@ export function watchCustomerMap(
     warn("Customer map not reloaded: the last good map stays in force", { problem });
   }
 
-  async function reload(): Promise<void> {
+  /** Reload the map if it changed; returns the reads applying it started, if any. */
+  function reload(): Promise<void> | null {
     let text: string;
     try {
-      text = await readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
+      text = readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
     } catch (err: unknown) {
       report(problemOf(err));
-      return;
+      return null;
     }
     const digest = digestOf(text);
     if (digest === applied) {
       lastProblem = null;
-      return;
+      return null;
     }
-    if (digest === refused) return;
+    if (digest === refused) return null;
     let map: CustomerMap;
     try {
-      map = parseCustomerMap(text, settings.maxCustomers);
+      map = parseCustomerMap(text, settings.maxCustomers, settings.storagePrefix);
     } catch (err: unknown) {
       refused = digest;
       report(problemOf(err));
-      return;
+      return null;
+    }
+    if (map.serial < appliedSerial) {
+      warn("Customer map serial went down: applied all the same in this release", {
+        serial: map.serial,
+        previousSerial: appliedSerial,
+      });
     }
     applied = digest;
+    appliedSerial = map.serial;
     refused = null;
     lastProblem = null;
     info("Customer map changed: applying it", { serial: map.serial });
-    await registry.applyMap(map);
+    // Applying drops customers at once; it does not wait for the vault reads.
+    return registry.applyMap(map);
   }
 
   async function check(): Promise<void> {
-    if (running) return;
-    running = true;
-    try {
-      await reload();
-      await registry.refreshDue();
-    } finally {
-      running = false;
-    }
+    // The file is read and applied synchronously, so two ticks never apply at
+    // once. Vault reads are not waited for before the next tick: a slow or
+    // unreachable vault never delays another customer's refresh (each
+    // customer is read by one tick at a time).
+    const applying = reload();
+    await Promise.all([applying, registry.refreshDue()]);
   }
 
   const timer = setInterval(() => {

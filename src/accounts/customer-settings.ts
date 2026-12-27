@@ -111,12 +111,16 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
   const secretCacheSeconds = intSetting(
     env, "CUSTOMER_SECRET_CACHE_SECONDS", CUSTOMER_SETTING_DEFAULTS.secretCacheSeconds, 2, 86_400,
   );
-  // Secrets due within one reload interval are read again on that tick, so a
-  // cache shorter than the interval would let every entry lapse between ticks.
-  if (secretCacheSeconds <= reloadSeconds) {
+  const vaultTimeoutMs = intSetting(
+    env, "CUSTOMER_VAULT_TIMEOUT_MS", CUSTOMER_SETTING_DEFAULTS.vaultTimeoutMs, 100, 300_000,
+  );
+  // Secrets are read again on the tick that still leaves one reload interval
+  // and one vault timeout before they expire, so a read always lands in time.
+  // A cache no longer than that would have every customer read on every tick.
+  if (secretCacheSeconds * 1000 <= reloadSeconds * 1000 + vaultTimeoutMs) {
     throw new CustomerSettingError(
       "CUSTOMER_SECRET_CACHE_SECONDS",
-      "longer than CUSTOMER_MAP_RELOAD_SECONDS, so secrets are read again before they expire",
+      "longer than CUSTOMER_MAP_RELOAD_SECONDS plus CUSTOMER_VAULT_TIMEOUT_MS, so secrets are read again before they expire",
     );
   }
 
@@ -129,7 +133,7 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     mapMaxBytes: intSetting(env, "CUSTOMER_MAP_MAX_BYTES", CUSTOMER_SETTING_DEFAULTS.mapMaxBytes, 1024, 104_857_600),
     reloadIntervalMs: reloadSeconds * 1000,
     secretCacheMs: secretCacheSeconds * 1000,
-    vaultTimeoutMs: intSetting(env, "CUSTOMER_VAULT_TIMEOUT_MS", CUSTOMER_SETTING_DEFAULTS.vaultTimeoutMs, 100, 300_000),
+    vaultTimeoutMs,
     vaultConcurrency: intSetting(env, "CUSTOMER_VAULT_CONCURRENCY", CUSTOMER_SETTING_DEFAULTS.vaultConcurrency, 1, 64),
     accountKeySecret,
     apiKeyMinLength: intSetting(env, "CUSTOMER_API_KEY_MIN_LENGTH", CUSTOMER_SETTING_DEFAULTS.apiKeyMinLength, 16, 4096),

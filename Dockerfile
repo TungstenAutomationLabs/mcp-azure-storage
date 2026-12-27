@@ -29,7 +29,8 @@ COPY tsconfig.json ./
 COPY src/ ./src/
 RUN npx tsc \
     && cp src/instrumentation.cjs dist/ \
-    && cp src/session-attributes.cjs dist/
+    && cp src/session-attributes.cjs dist/ \
+    && cp src/vault-span-filter.cjs dist/
 
 # ---------------------------------------------------------------------------
 # Stage 2: Runtime — minimal production image

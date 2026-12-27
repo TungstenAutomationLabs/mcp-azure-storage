@@ -210,7 +210,7 @@ beforeAll(async () => {
     baseConfig: getStorageConfig,
     serverKey: () => SERVER_KEY,
   });
-  await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)]), 50));
+  await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)]), 50, "kdc"));
 
   // As server.ts mounts them (rate limiters and Helmet aside).
   app = express();
@@ -390,7 +390,7 @@ describe("a key that opens no account reaches nothing", () => {
   });
 
   it("a frozen customer's key gets 401 once the map is applied, and the other customer is unaffected", async () => {
-    await registry.applyMap(parseCustomerMap(mapText([mapEntry(A, { state: "frozen" }), mapEntry(B)], 2), 50));
+    await registry.applyMap(parseCustomerMap(mapText([mapEntry(A, { state: "frozen" }), mapEntry(B)], 2), 50, "kdc"));
     try {
       const frozen = await mcp(A.apiKey, { method: "tools/call", params: { name: "store-info", arguments: {} } });
       expect(frozen.status).toBe(401);
@@ -398,18 +398,18 @@ describe("a key that opens no account reaches nothing", () => {
       const other = await mcp(B.apiKey, { method: "tools/call", params: { name: "store-info", arguments: {} } });
       expect(JSON.parse(extractJsonRpcResponse(other).result.content[0].text).auth.accountName).toBe(B.account);
     } finally {
-      await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)], 3), 50));
+      await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)], 3), 50, "kdc"));
     }
   });
 
   it("a removed customer's key gets 401", async () => {
-    await registry.applyMap(parseCustomerMap(mapText([mapEntry(B)], 4), 50));
+    await registry.applyMap(parseCustomerMap(mapText([mapEntry(B)], 4), 50, "kdc"));
     try {
       const res = await mcp(A.apiKey, { method: "tools/call", params: { name: "store-info", arguments: {} } });
       expect(res.status).toBe(401);
       expect(rec.built).toHaveLength(0);
     } finally {
-      await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)], 5), 50));
+      await registry.applyMap(parseCustomerMap(mapText([mapEntry(A), mapEntry(B)], 5), 50, "kdc"));
     }
   });
 });

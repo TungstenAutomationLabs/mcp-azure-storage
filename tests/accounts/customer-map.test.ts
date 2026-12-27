@@ -9,7 +9,7 @@ import { A, B, mapEntry, mapText } from "../helpers/customer-fixtures.js";
 /** Parse, returning the refusal's message ('' when accepted). */
 function refusal(text: string, max = 50): string {
   try {
-    parseCustomerMap(text, max);
+    parseCustomerMap(text, max, "kdc");
     return "";
   } catch (err) {
     expect(err).toBeInstanceOf(CustomerMapError);
@@ -19,7 +19,7 @@ function refusal(text: string, max = 50): string {
 
 describe("parseCustomerMap", () => {
   it("reads each customer's id, state, vault and key secret name", () => {
-    const map = parseCustomerMap(mapText([mapEntry(A), mapEntry(B, { state: "frozen" })], 7), 50);
+    const map = parseCustomerMap(mapText([mapEntry(A), mapEntry(B, { state: "frozen" })], 7), 50, "kdc");
     expect(map.serial).toBe(7);
     expect(map.customers).toEqual([
       { id: A.id, state: "active", vault: A.vault, apiKeySecret: "mcp-api-key" },
@@ -28,12 +28,12 @@ describe("parseCustomerMap", () => {
   });
 
   it("ignores the fields it does not read, and keeps none of them", () => {
-    const map = parseCustomerMap(mapText([mapEntry(A, { extra: { anything: 1 } })]), 50);
+    const map = parseCustomerMap(mapText([mapEntry(A, { extra: { anything: 1 } })]), 50, "kdc");
     expect(Object.keys(map.customers[0]).sort()).toEqual(["apiKeySecret", "id", "state", "vault"]);
   });
 
   it("normalises a vault address (case, trailing slash)", () => {
-    const map = parseCustomerMap(mapText([mapEntry({ id: A.id, vault: "https://KV-Customer-A.vault.azure.net/" })]), 50);
+    const map = parseCustomerMap(mapText([mapEntry({ id: A.id, vault: "https://KV-Customer-A.vault.azure.net/" })]), 50, "kdc");
     expect(map.customers[0].vault).toBe(A.vault);
   });
 
@@ -41,12 +41,12 @@ describe("parseCustomerMap", () => {
     const entry = mapEntry(A);
     (entry.secrets as Record<string, unknown>).storageServerKey = undefined;
     delete entry.storage;
-    const map = parseCustomerMap(JSON.stringify({ version: 1, serial: 1, customers: [entry] }), 50);
+    const map = parseCustomerMap(JSON.stringify({ version: 1, serial: 1, customers: [entry] }), 50, "kdc");
     expect(map.customers[0].apiKeySecret).toBeUndefined();
   });
 
   it("returns a frozen map", () => {
-    const map = parseCustomerMap(mapText([mapEntry(A)]), 50);
+    const map = parseCustomerMap(mapText([mapEntry(A)]), 50, "kdc");
     expect(Object.isFrozen(map)).toBe(true);
     expect(Object.isFrozen(map.customers)).toBe(true);
     expect(Object.isFrozen(map.customers[0])).toBe(true);
@@ -92,6 +92,16 @@ describe("parseCustomerMap", () => {
   it("refuses two customers sharing a vault, whatever its case", () => {
     expect(refusal(mapText([mapEntry(A), mapEntry({ id: B.id, vault: A.vault.toUpperCase() })]))).toContain(
       "customers.1.vault: another customer's vault",
+    );
+  });
+
+  it("refuses two ids that derive the same storage account name", () => {
+    // Under the prefix "kdc" an account keeps the id's last 21 characters, so
+    // these two ids, which differ only before that, would share one account.
+    const first = { id: `t_00000${"c".repeat(21)}`, vault: A.vault };
+    const second = { id: `t_99999${"c".repeat(21)}`, vault: B.vault };
+    expect(refusal(mapText([mapEntry(first), mapEntry(second)]))).toContain(
+      "customers.1.id: derives another customer's storage account name",
     );
   });
 

@@ -302,16 +302,17 @@ export interface ResolvedSasExpiry {
  * Throws an InvalidArgumentError if the resolved value exceeds
  * `SAS_MAX_EXPIRY_MINUTES` or is less than 1.
  *
+ * @param config        - The request's account configuration (its SAS settings).
  * @param expiryMinutes - Optional expiry in minutes (takes precedence).
  * @param expiryHours   - Optional expiry in hours (fallback).
  * @returns Resolved minutes and absolute expiry Date.
  * @throws {Error} (name: InvalidArgumentError) if out of bounds.
  */
 export function resolveSasExpiry(
+  config: StorageConfig,
   expiryMinutes?: number,
   expiryHours?: number,
 ): ResolvedSasExpiry {
-  const config = getStorageConfig();
   const ceiling = config.sasMaxExpiryMinutes;
 
   let minutes: number;
@@ -355,10 +356,10 @@ export function resolveSasExpiry(
 /**
  * Map the configured SAS protocol to the Azure SDK `SASProtocol` enum.
  *
+ * @param config - The request's account configuration (its SAS settings).
  * @returns `SASProtocol.Https` or `SASProtocol.HttpsAndHttp`.
  */
-export function getSasProtocol(): SASProtocol {
-  const config = getStorageConfig();
+export function getSasProtocol(config: StorageConfig): SASProtocol {
   return config.sasProtocol === "https,http"
     ? SASProtocol.HttpsAndHttp
     : SASProtocol.Https;

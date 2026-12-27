@@ -51,7 +51,7 @@ function setup(contents: VaultContents = standardVaults(), settings = testSettin
 }
 
 function map(entries: Record<string, unknown>[], serial = 1) {
-  return parseCustomerMap(mapText(entries, serial), 50);
+  return parseCustomerMap(mapText(entries, serial), 50, "kdc");
 }
 
 /** Every string any log call carried, flattened. */
@@ -147,7 +147,8 @@ describe("CustomerRegistry: a key opens its own customer's account", () => {
     expect(registry.customerCount).toBe(0);
     expect(registry.match(A.apiKey)).toBeNull();
     expect(registry.match(B.apiKey)).toBeNull();
-    expect(reader.calls).toHaveLength(0);
+    // The frozen customer's key alone is read, to compare it; never its account key.
+    expect(reader.calls).toEqual([{ vault: A.vault, name: API_KEY_SECRET }]);
   });
 });
 
@@ -301,6 +302,34 @@ describe("CustomerRegistry: secrets are cached with an expiry", () => {
     expect(registry.match(A.apiKey)).toBeNull();
   });
 
+  it("never lets a customer's key lapse between reads when reads take time", async () => {
+    // A clock the reads move forward, as a slow vault would, and a tick every
+    // reload interval. Mid-read, the key must still open its account.
+    let now = 0;
+    const settings = testSettings({ reloadIntervalMs: 30_000, secretCacheMs: 300_000, vaultTimeoutMs: 2_000 });
+    const contents = standardVaults();
+    const lapses: number[] = [];
+    let registry: CustomerRegistry;
+    const latencies = [100, 1_900, 50, 1_500, 1_999, 10, 1_000];
+    let call = 0;
+    const reader = {
+      async read(vault: string, name: string) {
+        now += latencies[call++ % latencies.length] / 2; // two secrets read together
+        if (registry && call > 2 && !registry.match(A.apiKey)) lapses.push(now);
+        return contents[vault][name] as string;
+      },
+      forget() {},
+    };
+    registry = new CustomerRegistry({ settings, reader, baseConfig: getStorageConfig, serverKey: () => SERVER_KEY, now: () => now });
+    await registry.applyMap(map([mapEntry(A)]));
+    for (let tick = 1; tick <= 60; tick++) {
+      now = Math.max(now, tick * settings.reloadIntervalMs);
+      expect(registry.match(A.apiKey)?.customerId, `at tick ${tick}`).toBe(A.id);
+      await registry.refreshDue();
+    }
+    expect(lapses).toEqual([]);
+  });
+
   it("expires secrets even if no tick runs", async () => {
     const { registry, advance } = setup();
     await registry.applyMap(map([mapEntry(A)]));
@@ -331,18 +360,54 @@ describe("CustomerRegistry: no two keys equal", () => {
     expect(registry.match(SERVER_KEY)).toBeNull();
     expect(registry.match(B.apiKey)?.customerId).toBe(B.id);
     expect(loggedText()).toContain('"reason":"duplicate_key"');
+    expect(loggedText()).toContain("rotate MCP_API_KEY");
   });
 
-  it("serves both again once the repeat is fixed", async () => {
+  it("keeps a shared key refused until every holder has a new key", async () => {
     const contents = standardVaults();
     contents[B.vault][API_KEY_SECRET] = A.apiKey;
     const { registry, advance } = setup(contents);
     await registry.applyMap(map([mapEntry(A), mapEntry(B)]));
+
+    // B gets a new key: B is served; the shared key still opens nothing.
     contents[B.vault][API_KEY_SECRET] = B.apiKey;
     advance(300_000 - 30_000);
     await registry.refreshDue();
-    expect(registry.match(A.apiKey)?.customerId).toBe(A.id);
     expect(registry.match(B.apiKey)?.customerId).toBe(B.id);
+    expect(registry.match(A.apiKey)).toBeNull();
+
+    // A gets a new key too: A is served again.
+    const fresh = `synthetic-customer-a-fresh-${"5".repeat(32)}`;
+    contents[A.vault][API_KEY_SECRET] = fresh;
+    advance(300_000 - 30_000);
+    await registry.refreshDue();
+    expect(registry.match(fresh)?.customerId).toBe(A.id);
+  });
+
+  it.each([
+    ["frozen", (m: Record<string, unknown>) => ({ ...m, state: "frozen" })],
+    ["removed", null],
+  ])("a shared key does not open the other customer once one holder is %s", async (_label, change) => {
+    const contents = standardVaults();
+    contents[B.vault][API_KEY_SECRET] = A.apiKey;
+    const { registry } = setup(contents);
+    await registry.applyMap(map([mapEntry(A), mapEntry(B)]));
+    expect(registry.match(A.apiKey)).toBeNull();
+
+    const entries = change ? [change(mapEntry(A)), mapEntry(B)] : [mapEntry(B)];
+    await registry.applyMap(map(entries, 2));
+    await registry.refreshDue();
+    // B's key is the shared one: it must open nothing, B's account included.
+    expect(registry.match(A.apiKey)).toBeNull();
+  });
+
+  it("compares a frozen customer's key at start-up: a key it shares opens nothing", async () => {
+    const contents = standardVaults();
+    contents[B.vault][API_KEY_SECRET] = A.apiKey;
+    const { registry } = setup(contents);
+    await registry.applyMap(map([mapEntry(A, { state: "frozen" }), mapEntry(B)]));
+    expect(registry.match(A.apiKey)).toBeNull();
+    expect(loggedText()).toContain('"reason":"duplicate_key"');
   });
 });
 
@@ -369,6 +434,18 @@ describe("CustomerRegistry: reads in flight", () => {
     expect(Date.now() - started).toBeLessThan(500);
     // The held secrets still open A's account meanwhile.
     expect((await registry.resolve(A.apiKey))?.customerId).toBe(A.id);
+  });
+
+  it("resolve() does not wait for a retry of a customer whose reads have failed", async () => {
+    const contents = standardVaults();
+    contents[A.vault][API_KEY_SECRET] = new VaultReadError("forbidden");
+    const { registry, reader } = setup(contents);
+    await registry.applyMap(map([mapEntry(A)]));
+    reader.gate = new Promise(() => { /* the retry never settles */ });
+    void registry.refreshDue();
+    const started = Date.now();
+    expect(await registry.resolve("an-unknown-key-long-enough-00000000000")).toBeNull();
+    expect(Date.now() - started).toBeLessThan(500);
   });
 
   it("resolve() waits at most one vault timeout", async () => {

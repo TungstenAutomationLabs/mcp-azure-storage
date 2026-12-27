@@ -17,14 +17,23 @@ import { join } from "node:path";
 import {
   loadCustomerMap,
   readCustomerMapFile,
-  readCustomerMapFileSync,
   watchCustomerMap,
   type CustomerMapWatcher,
 } from "../../src/accounts/customer-map-file.js";
 import { CustomerMapError } from "../../src/accounts/customer-map.js";
 import { CustomerRegistry } from "../../src/accounts/customer-registry.js";
 import { getStorageConfig } from "../../src/config.js";
-import { A, B, SERVER_KEY, fakeReader, mapEntry, mapText, standardVaults, testSettings } from "../helpers/customer-fixtures.js";
+import {
+  A,
+  B,
+  SERVER_KEY,
+  deferred,
+  fakeReader,
+  mapEntry,
+  mapText,
+  standardVaults,
+  testSettings,
+} from "../helpers/customer-fixtures.js";
 
 const MARK = "synthmapdir4K9";
 let dir: string;
@@ -62,29 +71,33 @@ describe("reading the map file", () => {
     expect(text).toBe(mapText([mapEntry(A)]));
   });
 
-  it("refuses a missing file without naming it", async () => {
+  it("refuses a missing file without naming it", () => {
     const missing = join(dir, "missing.json");
-    expect(() => readCustomerMapFileSync(missing, 1024)).toThrow(CustomerMapError);
-    await expect(readCustomerMapFile(missing, 1024)).rejects.toThrow(CustomerMapError);
+    expect(() => readCustomerMapFile(missing, 1024)).toThrow(CustomerMapError);
     try {
-      readCustomerMapFileSync(missing, 1024);
+      readCustomerMapFile(missing, 1024);
     } catch (err) {
       expect((err as Error).message).not.toContain(MARK);
       expect((err as Error).message).toContain("KD_CUSTOMER_MAP_FILE cannot be read");
     }
   });
 
-  it("refuses a directory", async () => {
+  it("refuses a directory", () => {
     const sub = join(dir, "a-directory");
     mkdirSync(sub);
-    expect(() => readCustomerMapFileSync(sub, 1024)).toThrow(/not a regular file/);
-    await expect(readCustomerMapFile(sub, 1024)).rejects.toThrow(/not a regular file/);
+    expect(() => readCustomerMapFile(sub, 1024)).toThrow(/not a regular file/);
   });
 
-  it("refuses a file larger than CUSTOMER_MAP_MAX_BYTES", async () => {
+  it("refuses a file larger than CUSTOMER_MAP_MAX_BYTES", () => {
     writeFileSync(file, "x".repeat(2048));
-    expect(() => readCustomerMapFileSync(file, 1024)).toThrow(/CUSTOMER_MAP_MAX_BYTES/);
-    await expect(readCustomerMapFile(file, 1024)).rejects.toThrow(/CUSTOMER_MAP_MAX_BYTES/);
+    expect(() => readCustomerMapFile(file, 1024)).toThrow(/CUSTOMER_MAP_MAX_BYTES/);
+  });
+
+  it("reads a file larger than one read chunk, up to the limit", () => {
+    const big = mapText([mapEntry(A)]).padEnd(200_000, " ");
+    writeFileSync(file, big);
+    expect(readCustomerMapFile(file, 300_000)).toBe(big);
+    expect(() => readCustomerMapFile(file, 150_000)).toThrow(/CUSTOMER_MAP_MAX_BYTES/);
   });
 
   it("refuses a map that fails its check at start-up", () => {
@@ -97,9 +110,9 @@ describe("reloading the map", () => {
   it("applies a changed map: a removed customer's key opens nothing", async () => {
     writeFileSync(file, mapText([mapEntry(A), mapEntry(B)]));
     const registry = registryFor();
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
     expect(registry.match(A.apiKey)?.customerId).toBe(A.id);
 
     writeFileSync(file, mapText([mapEntry(B)], 2));
@@ -112,9 +125,9 @@ describe("reloading the map", () => {
   it("applies a changed map: a frozen customer's key opens nothing", async () => {
     writeFileSync(file, mapText([mapEntry(A)]));
     const registry = registryFor();
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
 
     writeFileSync(file, mapText([mapEntry(A, { state: "frozen" })], 2));
     await watcher.check();
@@ -124,9 +137,9 @@ describe("reloading the map", () => {
   it("applies a new customer added to the map", async () => {
     writeFileSync(file, mapText([mapEntry(A)]));
     const registry = registryFor();
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
     expect(registry.match(B.apiKey)).toBeNull();
 
     writeFileSync(file, mapText([mapEntry(A), mapEntry(B)], 2));
@@ -138,9 +151,9 @@ describe("reloading the map", () => {
     writeFileSync(file, mapText([mapEntry(A)]));
     const registry = registryFor();
     const apply = vi.spyOn(registry, "applyMap");
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
     await watcher.check();
     await watcher.check();
     expect(apply).toHaveBeenCalledTimes(1);
@@ -149,9 +162,9 @@ describe("reloading the map", () => {
   it("keeps the last good map when the new one fails its check, and logs it once", async () => {
     writeFileSync(file, mapText([mapEntry(A)]));
     const registry = registryFor();
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
 
     writeFileSync(file, JSON.stringify({ version: 1, serial: 2, customers: [mapEntry(A, { state: "secret-state-value" })] }));
     await watcher.check();
@@ -166,9 +179,9 @@ describe("reloading the map", () => {
   it("keeps the last good map when the file disappears, and applies it again when it returns", async () => {
     writeFileSync(file, mapText([mapEntry(A)]));
     const registry = registryFor();
-    const { map, text } = loadCustomerMap(testSettings({ mapFile: file }));
-    await registry.applyMap(map);
-    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, text);
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
 
     rmSync(file);
     await watcher.check();
@@ -186,14 +199,63 @@ describe("reloading the map", () => {
       writeFileSync(file, mapText([mapEntry(A)]));
       const registry = registryFor();
       const settings = testSettings({ mapFile: file, reloadIntervalMs: 1000 });
-      const { map, text } = loadCustomerMap(settings);
-      await registry.applyMap(map);
+      const initial = loadCustomerMap(settings);
+      await registry.applyMap(initial.map);
       const check = vi.spyOn(registry, "refreshDue");
-      watcher = watchCustomerMap(settings, registry, text);
+      watcher = watchCustomerMap(settings, registry, initial);
       vi.advanceTimersByTime(1000);
       await vi.waitFor(() => expect(check).toHaveBeenCalled());
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("reloading the map: serials and slow vaults", () => {
+  it("applies a map whose serial went down, with a warning", async () => {
+    writeFileSync(file, mapText([mapEntry(A), mapEntry(B)], 5));
+    const registry = registryFor();
+    const initial = loadCustomerMap(testSettings({ mapFile: file }));
+    await registry.applyMap(initial.map);
+    watcher = watchCustomerMap(testSettings({ mapFile: file }), registry, initial);
+
+    writeFileSync(file, mapText([mapEntry(B)], 3));
+    await watcher.check();
+    expect(registry.match(A.apiKey)).toBeNull();
+    expect(JSON.stringify(logCalls)).toContain("Customer map serial went down");
+    expect(JSON.stringify(logCalls)).toContain('"previousSerial":5');
+  });
+
+  it("does not let one vault that never answers hold back the next tick", async () => {
+    let now = 1_000_000;
+    const contents = standardVaults();
+    const reader = fakeReader(contents);
+    const hang = deferred();
+    const read = reader.read.bind(reader);
+    // Customer B's vault never answers; customer A's answers at once.
+    reader.read = async (vault, name, signal) => {
+      if (vault === B.vault) await hang.promise;
+      return read(vault, name, signal);
+    };
+    const settings = testSettings({ mapFile: file });
+    const registry = new CustomerRegistry({
+      settings,
+      reader,
+      baseConfig: getStorageConfig,
+      serverKey: () => SERVER_KEY,
+      now: () => now,
+    });
+    writeFileSync(file, mapText([mapEntry(A), mapEntry(B)]));
+    const initial = loadCustomerMap(settings);
+    void registry.applyMap(initial.map);
+    watcher = watchCustomerMap(settings, registry, initial);
+    await vi.waitFor(() => expect(registry.match(A.apiKey)?.customerId).toBe(A.id));
+
+    // A's secrets come due; B's first read is still hanging.
+    now += settings.secretCacheMs - settings.reloadIntervalMs;
+    const before = reader.calls.filter((c) => c.vault === A.vault).length;
+    void watcher.check();
+    await vi.waitFor(() => expect(reader.calls.filter((c) => c.vault === A.vault).length).toBeGreaterThan(before));
+    hang.resolve();
   });
 });

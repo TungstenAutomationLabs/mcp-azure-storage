@@ -94,6 +94,7 @@ var PeriodicExportingMetricReader = require('@opentelemetry/sdk-metrics').Period
 var BatchLogRecordProcessor = require('@opentelemetry/sdk-logs').BatchLogRecordProcessor;
 var getNodeAutoInstrumentations = require('@opentelemetry/auto-instrumentations-node').getNodeAutoInstrumentations;
 var sessionAttributes = require('./session-attributes.cjs').sessionAttributes;
+var vaultSpanFilter = require('./vault-span-filter.cjs');
 var crypto = require('crypto');
 
 // -- PII scrubbing for outbound HTTP and undici (fetch) spans -----------------
@@ -453,6 +454,9 @@ var instrumentations = getNodeAutoInstrumentations({
   // Non-storage URLs handled by incoming/outgoing distinction.
   // Incoming spans get session attributes attached.
   '@opentelemetry/instrumentation-http': {
+    // No span for a request to a customer's Key Vault: its host may name the
+    // customer (see vault-span-filter.cjs).
+    ignoreOutgoingRequestHook: vaultSpanFilter.ignoreKeyVaultRequest,
     startIncomingSpanHook: function (request) {
       return sessionAttributes(request);
     },
@@ -470,6 +474,7 @@ var instrumentations = getNodeAutoInstrumentations({
   // called (e.g. blob-upload-from-url). Without this hook, source URLs
   // including SAS tokens and file names leak into telemetry.
   '@opentelemetry/instrumentation-undici': {
+    ignoreRequestHook: vaultSpanFilter.ignoreKeyVaultUndiciRequest,
     startSpanHook: function () {
       // No extra attributes needed on span start.
       return {};

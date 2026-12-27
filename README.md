@@ -79,6 +79,7 @@ mcp-azure-storage/
 │   ├── config.ts                  # Storage config from env vars (singleton), per-account helpers
 │   ├── instrumentation.cjs        # OpenTelemetry SDK bootstrap (loaded via --require before app starts)
 │   ├── session-attributes.cjs     # Extracts mcp-session-id header for OTel trace correlation
+│   ├── vault-span-filter.cjs      # No telemetry span for Key Vault requests (customer map)
 │   ├── accounts/                  # Several customers' accounts (customer map, optional)
 │   │   ├── request-account.ts     # The account a request is served against, chosen by its key
 │   │   ├── customer-settings.ts   # Customer map settings and their defaults
@@ -138,6 +139,7 @@ mcp-azure-storage/
 │   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
 │   ├── server-customer-map.test.ts # Real server with a customer map (start-up, refusals, no secrets in output)
 │   ├── session-attributes.test.ts # Session attribute extraction tests
+│   ├── vault-span-filter.test.ts  # Key Vault requests get no telemetry span
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
 │   ├── tls-server.test.ts         # TLS termination and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
@@ -614,7 +616,7 @@ The key a request presents decides its account, and nothing else can:
 
 | Key presented | Account served | Notes |
 |---|---|---|
-| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Holds the server's own work queue. Unchanged. |
+| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Unchanged: for the host application's own data, such as a shared work queue. |
 | A customer's own key | That customer's own account alone | Every tool, resource, signed link (SAS), queue call and `POST /upload`. |
 | Any other key | None: HTTP 401 | Also a customer that is frozen, removed, or whose secrets cannot be read. |
 
@@ -643,10 +645,10 @@ A JSON file, usually a mounted volume. The server reads these fields of each cus
 |---|---|
 | `id` | The customer's id: `t_` and 26 lower-case letters and digits. Its storage account name is derived from it: `KD_CUSTOMER_STORAGE_PREFIX`, then the id's last (24 - prefix length) characters (with `kdc`, the example above is `kdc8a7k3m9q2w4e6r8t0y2u4`). |
 | `state` | `active` or `frozen`. A frozen customer is not served. |
-| `vault` | The customer's own Key Vault. No two customers may share one. |
+| `vault` | The customer's own Key Vault. No two customers may share one, nor derive the same account name. |
 | `secrets.storageServerKey` | The name of the secret in that vault holding the customer's own key to this server. A customer without it has no storage and is not served. |
 
-The map is checked whole: one wrong entry refuses the whole map. At start-up a map that fails, or a file that cannot be read, stops the server. It is then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`; a changed map is applied at once (a customer removed or frozen stops being served in the same step), while a changed map that fails its check leaves the last good map in force and is logged once. The map is not signed yet; a signature check, with its public key as a setting, comes in a later release, so for now protect the file as you protect the server's own settings.
+The map is checked whole: one wrong entry refuses the whole map. At start-up a map that fails, or a file that cannot be read, stops the server. It is then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`; a changed map is applied at once (a customer removed or frozen stops being served in the same step), while a changed map that fails its check leaves the last good map in force and is logged once. The map is not signed yet, and a map whose `serial` is lower than the last one is applied with a warning; a later release signs the map, requires serials to rise and adds its public key as a setting. Until then, protect the file as you protect the server's own settings.
 
 ### Each customer's secrets
 
@@ -655,17 +657,17 @@ From each customer's own vault the server reads two secrets with its **managed i
 - the secret the map names in `secrets.storageServerKey`: the customer's own key to this server;
 - `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` (default `storage-account-key`): the customer's storage account key.
 
-Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key.
+Grant the server's identity read (`get`) on exactly these two secrets in each customer's vault, and nothing else. Clients that call the server on a customer's behalf need the customer's key, never its account key. A frozen customer is not served, but its key (never its account key) is still read so that no other customer can be given the same key.
 
-The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the reload tick before they expire, and never used past it; only a SHA-256 digest of each customer's key is held in memory. So:
+The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the tick that still leaves one reload interval and one vault timeout before they expire (so a read always lands in time), and never used past it; only a SHA-256 digest of each customer's key is held in memory. So:
 
 - a key rotated in a vault is taken within `CUSTOMER_SECRET_CACHE_SECONDS` (the old key stops working then too);
 - to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS`);
 - a read that fails refuses that customer once what was read before expires, and is retried on every tick. It never falls back to any other account.
 
-**Refusals**, each logged once with the customer's id and a reason code: `secret_missing`, `forbidden`, `throttled`, `timeout`, `empty_secret`, `vault_error`, `weak_key` (shorter than `CUSTOMER_API_KEY_MIN_LENGTH`), `invalid_account_key` (not base64), and `duplicate_key`: no two keys may be equal, so a customer whose key equals another customer's, or the server's own key, is refused and the key opens neither customer.
+**Refusals**, each logged once with the customer's id and a reason code: `secret_missing`, `forbidden`, `throttled`, `timeout`, `empty_secret`, `vault_error`, `weak_key` (shorter than `CUSTOMER_API_KEY_MIN_LENGTH`), `invalid_account_key` (not base64), and `duplicate_key`. No two keys may be equal: a key held by two customers (frozen ones included) opens neither, and stays refused for as long as the server runs even if one holder is later frozen or removed, so every holder must be given a new key. A customer whose key equals `MCP_API_KEY` is refused; give it a new key and rotate `MCP_API_KEY`, which keeps opening the server's own account.
 
-Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map file's location or its content.
+Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map file's location or its content. Requests to Key Vault are not traced at all (a vault's host name may name its customer); their outcome is in the log.
 
 ---
 
@@ -1392,12 +1394,12 @@ Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#s
 | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. |
 | `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map file read (1 MiB). |
 | `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often the map is checked for a change and due secrets are read again. |
-| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS`. |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS` plus `CUSTOMER_VAULT_TIMEOUT_MS`. |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
 | `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once. |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
 | `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. |
-| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. |
+| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. (It is also read by the Azure SDK for the server's own account when `AZURE_USE_MANAGED_IDENTITY=true`, as before.) |
 
 ### Connection Stability (Azure Container Apps)
 

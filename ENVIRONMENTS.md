@@ -239,9 +239,9 @@ One deployment can serve many customers, each from its own storage account, inst
 The bundled `infra/main.bicep` does not set this up: it deploys a server for one account. A deployment that serves several customers provides, in its own infrastructure:
 
 1. **The map file**, mounted into the container (for example from a secret volume), and `KD_CUSTOMER_MAP_FILE` set to its path. The server reloads it when it changes.
-2. **The server's managed identity** with read (`get`) on exactly two secrets in each customer's own Key Vault: the customer's key to the server (the name the map gives in `secrets.storageServerKey`) and its storage account key (`storage-account-key`, or `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET`). Set `AZURE_CLIENT_ID` to the identity's client id when it is user-assigned.
+2. **The server's managed identity** with read (`get`) on exactly two secrets in each customer's own Key Vault (frozen customers included: a frozen customer's key is still read, to compare it with the others): the customer's key to the server (the name the map gives in `secrets.storageServerKey`) and its storage account key (`storage-account-key`, or `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET`). Set `AZURE_CLIENT_ID` to the identity's client id when it is user-assigned.
 3. **Each customer's storage account**, named by the rule the map's ids follow: `KD_CUSTOMER_STORAGE_PREFIX` (default `kdc`), then the end of the customer's id.
-4. **The server's own account and key** (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `MCP_API_KEY`) as for any deployment; that account holds the server's own work queue.
+4. **The server's own account and key** (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `MCP_API_KEY`) as for any deployment, for the host application's own data such as a shared work queue.
 
 Different environments (dev, test, prod) each have their own map, vaults and accounts; nothing is shared between them.
 
@@ -270,7 +270,7 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). |
 | `CUSTOMER_MAP_MAX_BYTES` | No | Container settings | The largest map file read (default `1048576`). |
 | `CUSTOMER_MAP_RELOAD_SECONDS` | No | Container settings | How often the map is checked for a change (default `30`). |
-| `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`). |
+| `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`; longer than the reload interval plus the vault timeout). |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | No | Container settings | The longest one Key Vault read may take (default `10000`). |
 | `CUSTOMER_VAULT_CONCURRENCY` | No | Container settings | How many customers' vaults are read at once (default `4`). |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | No | Container settings | The secret in each customer's vault holding its account key (default `storage-account-key`). |

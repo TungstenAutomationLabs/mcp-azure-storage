@@ -2,23 +2,28 @@
  * The customers this server serves, each with the secrets read from its own
  * vault, and the account each customer's key opens.
  *
- * - **A key decides its account.** A presented key is matched against every
- *   served customer's key (SHA-256 digests compared in constant time, every
- *   entry checked); the one it equals gives the customer's own account. A key
- *   that matches none is refused by the caller. The keys themselves are not
- *   kept: only their digests.
+ * - **A key decides its account.** A presented key's SHA-256 digest is looked
+ *   up among the served customers' key digests; the one it equals gives that
+ *   customer's own account. A key that matches none is refused by the caller.
+ *   The keys themselves are not kept, only their digests. (The lookup is by
+ *   digest, so its timing can say nothing useful about any key.)
  * - **Cached with an expiry.** Each customer's two secrets (its key to this
  *   server and its storage account key) are read together and used until
  *   `CUSTOMER_SECRET_CACHE_SECONDS` after the read, never longer: an expired
- *   entry matches nothing. They are read again on the reload tick before they
- *   expire; a read that fails keeps the entry until its own expiry, then the
- *   customer is refused until a read succeeds.
+ *   entry matches nothing. They are read again on a reload tick while at least
+ *   one vault timeout remains, so a read that succeeds always lands before the
+ *   old secrets expire. A read that fails keeps the entry until its own expiry;
+ *   then the customer is refused until a read succeeds.
  * - **Dropped at once** when the customer leaves the map, is frozen in it, or
- *   no longer names its key: its digest and account key are removed in the
- *   same step as the map is applied.
- * - **No two keys equal.** A customer whose key equals another customer's, or
- *   the server's own key, is refused (`duplicate_key`): the key opens neither
- *   customer. The server's own key keeps opening the server's own account.
+ *   no longer names its key: its account key and served digest are removed in
+ *   the same step as the map is applied.
+ * - **No two keys equal.** A frozen customer's key is still read (its key
+ *   alone, never its account key) so it can be compared, but never served. A
+ *   key held by two customers, or equal to the server's own key, is refused
+ *   (`duplicate_key`), and stays refused for the life of the process even if
+ *   one holder is later frozen or removed: every holder must get a new key.
+ *   The server's own key keeps opening the server's own account, so a
+ *   customer holding it must be given a new one, and `MCP_API_KEY` rotated.
  * - **Refusals are bounded codes** logged with the customer's id; a key, an
  *   account key, a vault address or the map file is never logged.
  *
@@ -41,25 +46,29 @@ export type CustomerRefusal = VaultFailure | "weak_key" | "invalid_account_key" 
 /** Why a customer left service when a map was applied. */
 type DropReason = "removed" | "frozen" | "no_storage" | "changed";
 
-/** A customer's secrets as held: the key's digest, never the key. */
+/** What was read for a customer: its key's digest, never the key. */
 interface LoadedSecrets {
-  readonly apiKeyDigest: Buffer;
-  readonly account: RequestAccount;
+  readonly digest: string;
+  /** The account its key opens; null for a frozen customer, whose key is read only to compare it. */
+  readonly account: RequestAccount | null;
   readonly expiresAt: number;
 }
 
-/** One served customer. */
+/** One customer that names its key in the map. */
 interface Entry {
   readonly customer: MappedCustomer & { readonly apiKeySecret: string };
+  /** Active: served. Frozen: its key is read only to compare it with the others. */
+  readonly served: boolean;
   readonly accountName: string;
   secrets: LoadedSecrets | null;
   failure: CustomerRefusal | null;
   loading: boolean;
+  /** Whether a read has been tried at all (a first read is waited for, a retry is not). */
+  attempted: boolean;
 }
 
 /** A key that opens an account, while it has not expired. */
 interface ServedKey {
-  readonly digest: Buffer;
   readonly account: RequestAccount;
   readonly expiresAt: number;
 }
@@ -79,14 +88,19 @@ export interface CustomerRegistryDeps {
 /** A storage account key: base64, as Azure gives it. */
 const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
-/** SHA-256 of a key, the only form in which a customer's key is held. */
-function digestOf(key: string): Buffer {
-  return crypto.createHash("sha256").update(key, "utf8").digest();
+/** SHA-256 of a key, hex: the only form in which a customer's key is held. */
+function digestOf(key: string): string {
+  return crypto.createHash("sha256").update(key, "utf8").digest("hex");
 }
 
 /** Whether a value can be a storage account key. */
 function isAccountKey(value: string): boolean {
   return value.length % 4 === 0 && ACCOUNT_KEY_PATTERN.test(value);
+}
+
+/** Whether two entries name the same customer the same way (so what was read for one holds for the other). */
+function sameEntry(a: Entry["customer"], served: boolean, b: Entry): boolean {
+  return a.vault === b.customer.vault && a.apiKeySecret === b.customer.apiKeySecret && served === b.served;
 }
 
 /** Resolve after `promise` settles or `ms` pass, whichever is first. */
@@ -105,8 +119,11 @@ async function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> 
 
 export class CustomerRegistry implements CustomerKeyResolver {
   private readonly entries = new Map<string, Entry>();
-  private served: readonly ServedKey[] = [];
-  private duplicates = new Set<string>();
+  private served = new Map<string, ServedKey>();
+  /** Digests seen held by two holders: refused for the life of the process. */
+  private readonly burnt = new Set<string>();
+  /** Customers refused because their key is burnt (to log each change once). */
+  private refusedDuplicates = new Set<string>();
   private readonly inFlight = new Set<Promise<void>>();
   private readonly now: () => number;
 
@@ -116,27 +133,30 @@ export class CustomerRegistry implements CustomerKeyResolver {
 
   /** How many customers the applied map has this server serve (active, with a key named). */
   get customerCount(): number {
-    return this.entries.size;
+    let n = 0;
+    for (const entry of this.entries.values()) if (entry.served) n++;
+    return n;
   }
 
   /**
-   * Apply a checked map. Customers removed, frozen or without a key named are
-   * dropped before this returns; new customers' secrets are then read.
+   * Apply a checked map. Customers removed, frozen or without a key named stop
+   * being served before this returns; new customers' secrets are then read.
    *
    * @returns A promise that settles once the reads this started have finished.
    */
   applyMap(map: CustomerMap): Promise<void> {
     const named = new Map(map.customers.map((c) => [c.id, c]));
-    const wanted = new Map<string, Entry["customer"]>();
+    const wanted = new Map<string, { customer: Entry["customer"]; served: boolean }>();
     for (const c of map.customers) {
-      if (c.state === "active" && c.apiKeySecret) wanted.set(c.id, { ...c, apiKeySecret: c.apiKeySecret });
+      if (c.apiKeySecret) wanted.set(c.id, { customer: { ...c, apiKeySecret: c.apiKeySecret }, served: c.state === "active" });
     }
 
     for (const [id, entry] of this.entries) {
       const next = wanted.get(id);
-      if (next && next.vault === entry.customer.vault && next.apiKeySecret === entry.customer.apiKeySecret) continue;
+      if (next && sameEntry(next.customer, next.served, entry)) continue;
       this.entries.delete(id);
-      if (!next || next.vault !== entry.customer.vault) this.deps.reader.forget(entry.customer.vault);
+      if (!next || next.customer.vault !== entry.customer.vault) this.deps.reader.forget(entry.customer.vault);
+      if (!entry.served) continue;
       const mapped = named.get(id);
       const reason: DropReason = !mapped
         ? "removed"
@@ -146,14 +166,16 @@ export class CustomerRegistry implements CustomerKeyResolver {
       info("Customer dropped from service: its key opens nothing", { customerId: id, reason });
     }
 
-    for (const [id, customer] of wanted) {
+    for (const [id, { customer, served }] of wanted) {
       if (this.entries.has(id)) continue;
       this.entries.set(id, {
         customer,
+        served,
         accountName: customerStorageAccountName(this.deps.settings.storagePrefix, id),
         secrets: null,
         failure: null,
         loading: false,
+        attempted: false,
       });
     }
 
@@ -161,19 +183,20 @@ export class CustomerRegistry implements CustomerKeyResolver {
     info("Customer map applied", {
       serial: map.serial,
       customers: map.customers.length,
-      served: this.entries.size,
+      served: this.customerCount,
     });
     return this.refreshDue();
   }
 
   /**
    * Read the secrets of every customer whose secrets are missing or expire
-   * within one reload interval. Called on each reload tick.
+   * within one reload interval and one vault timeout. Called on each tick.
    *
    * @returns A promise that settles once these reads have finished.
    */
   refreshDue(): Promise<void> {
-    const horizon = this.now() + this.deps.settings.reloadIntervalMs;
+    const { reloadIntervalMs, vaultTimeoutMs } = this.deps.settings;
+    const horizon = this.now() + reloadIntervalMs + vaultTimeoutMs;
     const due = [...this.entries.values()].filter(
       (e) => !e.loading && (!e.secrets || e.secrets.expiresAt <= horizon),
     );
@@ -190,21 +213,15 @@ export class CustomerRegistry implements CustomerKeyResolver {
    * a vault (the rate limiter calls it before authentication).
    */
   match(presented: string): RequestAccount | null {
-    const digest = digestOf(presented);
-    const now = this.now();
-    let found: RequestAccount | null = null;
-    // Every entry is compared, so the time taken does not say which matched.
-    for (const key of this.served) {
-      if (crypto.timingSafeEqual(digest, key.digest) && key.expiresAt > now) found = key.account;
-    }
-    return found;
+    const key = this.served.get(digestOf(presented));
+    return key && key.expiresAt > this.now() ? key.account : null;
   }
 
   /**
    * The account `presented` opens, or null. When it matches nothing while a
-   * customer's first secrets are being read (at start-up, or for a customer
-   * just added), waits for those reads, at most one vault timeout, and matches
-   * once more. A routine read of secrets already held is not waited for.
+   * customer's first read is in progress (at start-up, or for a customer just
+   * added), waits for the reads, at most one vault timeout, and matches once
+   * more. A retry, or a routine read of secrets already held, is not waited for.
    */
   async resolve(presented: string): Promise<RequestAccount | null> {
     const found = this.match(presented);
@@ -213,22 +230,24 @@ export class CustomerRegistry implements CustomerKeyResolver {
     return this.match(presented);
   }
 
-  /** Whether any customer's secrets are being read for the first time. */
+  /** Whether any served customer's first read is in progress. */
   private firstReadsInFlight(): boolean {
     for (const entry of this.entries.values()) {
-      if (entry.loading && entry.secrets === null) return true;
+      if (entry.served && entry.loading && !entry.attempted) return true;
     }
     return false;
   }
 
-  /** Read one customer's two secrets, and hold them if they pass. */
+  /** Read one customer's secrets, and hold them if they pass. */
   private async load(entry: Entry): Promise<void> {
     const { id, vault, apiKeySecret } = entry.customer;
     const { accountKeySecret, vaultTimeoutMs, apiKeyMinLength, secretCacheMs } = this.deps.settings;
+    const read = (name: string) => this.deps.reader.read(vault, name, AbortSignal.timeout(vaultTimeoutMs));
     try {
+      // A frozen customer's key is read only to compare it: never its account key.
       const [apiKey, accountKey] = await Promise.all([
-        this.deps.reader.read(vault, apiKeySecret, AbortSignal.timeout(vaultTimeoutMs)),
-        this.deps.reader.read(vault, accountKeySecret, AbortSignal.timeout(vaultTimeoutMs)),
+        read(apiKeySecret),
+        entry.served ? read(accountKeySecret) : Promise.resolve(null),
       ]);
       // Removed, frozen or changed while its vault was read: what was read is dropped.
       if (this.entries.get(id) !== entry) return;
@@ -236,26 +255,31 @@ export class CustomerRegistry implements CustomerKeyResolver {
         this.fail(entry, "weak_key");
         return;
       }
-      if (!isAccountKey(accountKey)) {
+      if (accountKey !== null && !isAccountKey(accountKey)) {
         this.fail(entry, "invalid_account_key");
         return;
       }
       const first = entry.secrets === null || entry.failure !== null;
       entry.secrets = {
-        apiKeyDigest: digestOf(apiKey),
-        account: Object.freeze({
-          config: customerStorageConfig(this.deps.baseConfig(), entry.accountName, accountKey),
-          customerId: id,
-        }),
+        digest: digestOf(apiKey),
+        account: accountKey === null
+          ? null
+          : Object.freeze({
+            config: customerStorageConfig(this.deps.baseConfig(), entry.accountName, accountKey),
+            customerId: id,
+          }),
         expiresAt: this.now() + secretCacheMs,
       };
       entry.failure = null;
-      (first ? info : debug)("Customer secrets read: its own account is served", { customerId: id });
+      if (entry.served) {
+        (first ? info : debug)("Customer secrets read: its own account is served", { customerId: id });
+      }
     } catch (err: unknown) {
       if (this.entries.get(id) !== entry) return;
       this.fail(entry, classifyVaultError(err));
     } finally {
       entry.loading = false;
+      entry.attempted = true;
       if (this.entries.get(id) === entry) this.rebuild();
     }
   }
@@ -263,51 +287,58 @@ export class CustomerRegistry implements CustomerKeyResolver {
   /** Record a failed read; logged when the reason changes, not on every tick. */
   private fail(entry: Entry, reason: CustomerRefusal): void {
     if (entry.failure !== reason) {
-      warn("Customer secrets not read: the customer is refused once any secrets held expire", {
-        customerId: entry.customer.id,
-        reason,
-      });
+      const message = entry.served
+        ? "Customer secrets not read: the customer is refused once any secrets held expire"
+        : "Frozen customer's key not read: it cannot be compared with the other keys";
+      warn(message, { customerId: entry.customer.id, reason });
     }
     entry.failure = reason;
   }
 
-  /** Rebuild the keys that open accounts, leaving out every key two accounts share. */
+  /** Rebuild the keys that open accounts, leaving out every key two holders share. */
   private rebuild(): void {
     const serverKey = this.deps.serverKey();
-    const serverDigest = serverKey ? digestOf(serverKey).toString("hex") : null;
-    const counts = new Map<string, number>();
+    const serverDigest = serverKey ? digestOf(serverKey) : null;
+
+    const holders = new Map<string, number>();
     for (const entry of this.entries.values()) {
       if (!entry.secrets) continue;
-      const hex = entry.secrets.apiKeyDigest.toString("hex");
-      counts.set(hex, (counts.get(hex) ?? 0) + 1);
+      holders.set(entry.secrets.digest, (holders.get(entry.secrets.digest) ?? 0) + 1);
+    }
+    for (const [digest, count] of holders) {
+      if (count > 1 || digest === serverDigest) this.burnt.add(digest);
     }
 
-    const served: ServedKey[] = [];
-    const duplicates = new Set<string>();
+    const served = new Map<string, ServedKey>();
+    const refused = new Set<string>();
     for (const [id, entry] of this.entries) {
       if (!entry.secrets) continue;
-      const hex = entry.secrets.apiKeyDigest.toString("hex");
-      if ((counts.get(hex) ?? 0) > 1 || hex === serverDigest) {
-        duplicates.add(id);
+      if (this.burnt.has(entry.secrets.digest)) {
+        refused.add(id);
         continue;
       }
-      served.push({ digest: entry.secrets.apiKeyDigest, account: entry.secrets.account, expiresAt: entry.secrets.expiresAt });
+      if (entry.served && entry.secrets.account) {
+        served.set(entry.secrets.digest, { account: entry.secrets.account, expiresAt: entry.secrets.expiresAt });
+      }
     }
 
-    for (const id of duplicates) {
-      if (!this.duplicates.has(id)) {
-        logError("Customer key equals another account's key: refused, the key opens neither customer", {
-          customerId: id,
-          reason: "duplicate_key",
-        });
+    for (const id of refused) {
+      if (this.refusedDuplicates.has(id)) continue;
+      const shared = this.entries.get(id)?.secrets?.digest === serverDigest;
+      logError(
+        shared
+          ? "Customer key equals the server's own key: the customer is refused; give it a new key and rotate MCP_API_KEY"
+          : "Customer key is held by another customer too: refused for every holder until each has a new key",
+        { customerId: id, reason: "duplicate_key" },
+      );
+    }
+    for (const id of this.refusedDuplicates) {
+      const entry = this.entries.get(id);
+      if (!refused.has(id) && entry?.served) {
+        info("Customer has a new key no one else holds: its own account is served again", { customerId: id });
       }
     }
-    for (const id of this.duplicates) {
-      if (!duplicates.has(id) && this.entries.has(id)) {
-        info("Customer key no longer shared: its own account is served again", { customerId: id });
-      }
-    }
-    this.duplicates = duplicates;
-    this.served = Object.freeze(served);
+    this.refusedDuplicates = refused;
+    this.served = served;
   }
 }

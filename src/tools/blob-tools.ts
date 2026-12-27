@@ -388,9 +388,9 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
 
       if (returnUrl) {
         // Return a SAS URL for direct access (requires shared key)
-        const { expiresOn } = resolveSasExpiry(undefined, sasExpiryHours);
+        const { expiresOn } = resolveSasExpiry(config, undefined, sasExpiryHours);
         const credential = getSharedKeyCredential(config);
-        const protocol = getSasProtocol();
+        const protocol = getSasProtocol(config);
 
         // Build optional Content-Disposition override for the SAS rscd parameter
         const sasValues: Record<string, unknown> = {
@@ -689,10 +689,10 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       // Validate permissions via SDK parser
       const parsedPermissions = validateBlobPermissions(permissions);
       // Resolve expiry with ceiling enforcement
-      const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
+      const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
       const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol();
+      const protocol = getSasProtocol(config);
 
       // Build optional Content-Disposition override for the SAS rscd parameter
       const sasValues: Record<string, unknown> = {
@@ -741,10 +741,10 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       // Validate permissions via SDK parser
       const parsedPermissions = validateContainerPermissions(permissions);
       // Resolve expiry with ceiling enforcement
-      const { expiresOn } = resolveSasExpiry(expiryMinutes, expiryHours);
+      const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
       const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol();
+      const protocol = getSasProtocol(config);
       const sasToken = generateBlobSASQueryParameters(
         {
           containerName,

@@ -268,4 +268,30 @@ describe("config", () => {
       vi.doUnmock("@azure/identity");
     });
   });
+  // ── customerStorageConfig ────────────────────────────────────────────────
+
+  describe("customerStorageConfig", () => {
+    it("reaches a customer's account with its own key, even when the server uses managed identity", async () => {
+      process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
+      process.env.AZURE_USE_MANAGED_IDENTITY = "true";
+      process.env.AZURE_BLOB_SERVICE_URL = "http://127.0.0.1:10000/myaccount";
+      delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
+
+      const { _resetConfigForTesting, getStorageConfig, customerStorageConfig, getCredential, getServiceUrl } =
+        await import("../src/config.js");
+      _resetConfigForTesting();
+
+      const key = Buffer.from("synthetic customer account key").toString("base64");
+      const customer = customerStorageConfig(getStorageConfig(), "kdccustomeraccount", key);
+      const cred = (await getCredential(customer)) as { accountName: string; computeHMACSHA256(s: string): string };
+      const { createHmac } = await import("node:crypto");
+      expect(cred.accountName).toBe("kdccustomeraccount");
+      expect(cred.computeHMACSHA256("probe")).toBe(
+        createHmac("sha256", Buffer.from(key, "base64")).update("probe", "utf8").digest("base64"),
+      );
+      // The server's endpoint override names the server's account, never the customer's.
+      expect(getServiceUrl(customer, "blob")).toBe("https://kdccustomeraccount.blob.core.windows.net");
+      expect(getServiceUrl(getStorageConfig(), "blob")).toBe("http://127.0.0.1:10000/myaccount");
+    });
+  });
 });

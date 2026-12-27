@@ -36,7 +36,8 @@ export interface CustomerMode {
  * @throws {CustomerMapError} When the map cannot be read or fails its check.
  */
 export function startCustomerMode(settings: CustomerSettings, reader?: SecretReader): CustomerMode {
-  const { map, text } = loadCustomerMap(settings);
+  const initial = loadCustomerMap(settings);
+  const { map } = initial;
   const registry = new CustomerRegistry({
     settings,
     reader: reader ?? createKeyVaultSecretReader(settings.managedIdentityClientId),
@@ -44,7 +45,7 @@ export function startCustomerMode(settings: CustomerSettings, reader?: SecretRea
     serverKey: () => process.env.MCP_API_KEY,
   });
   void registry.applyMap(map);
-  const watcher = watchCustomerMap(settings, registry, text);
+  const watcher = watchCustomerMap(settings, registry, initial);
   return {
     registry,
     watcher,
