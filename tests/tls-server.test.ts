@@ -29,6 +29,17 @@ import {
 const HAS_OPENSSL = isOpensslAvailable();
 
 /**
+ * Whether the OpenSSL Node.js runs on offers hybrid post-quantum key exchange
+ * by default (OpenSSL 3.5 or later; every official Node.js 26 build bundles
+ * 3.5). A Node.js linked to an older system OpenSSL skips that test.
+ */
+function nodeOpensslAtLeast(major: number, minor: number): boolean {
+  const [maj, min] = process.versions.openssl.split(".").map((part) => parseInt(part, 10));
+  return maj > major || (maj === major && min >= minor);
+}
+const HAS_HYBRID_KEY_EXCHANGE = nodeOpensslAtLeast(3, 5);
+
+/**
  * Make an HTTPS GET request with self-signed certificate support.
  *
  * @returns The response body as a string and the status code.
@@ -291,7 +302,8 @@ describe.skipIf(!HAS_OPENSSL)("TLS key exchange", () => {
   // The server sets no key exchange groups, so Node's default ('auto') leaves
   // the choice to its bundled OpenSSL, which from 3.5 offers and prefers the
   // hybrid group X25519MLKEM768. This fails if a change pins classical groups.
-  it("agrees hybrid post-quantum key exchange (X25519MLKEM768) with a default client", async () => {
+  // (getEphemeralKeyInfo() reports the hybrid group's name on Node.js 26.)
+  it.skipIf(!HAS_HYBRID_KEY_EXCHANGE)("agrees hybrid post-quantum key exchange (X25519MLKEM768) with a default client", async () => {
     const result = await startTestHttpsServer(testCert.certPath, testCert.keyPath);
     server = result.server;
 
