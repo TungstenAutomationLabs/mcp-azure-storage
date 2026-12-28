@@ -87,6 +87,15 @@ const TRUST_FAILURES: ReadonlySet<CustomerMapRefusal> = new Set<CustomerMapRefus
   "set_account", "serial_fell", "serial_reused",
 ]);
 
+/**
+ * Refusals a read between the host application's two writes can show (the
+ * map is written, then its signature): no signature yet (`unsigned`, which is
+ * only ever a refusal when one is required), or the old one (`bad_signature`).
+ * Each is read again at once, then logged as a warning, and as an error once
+ * a second check in a row ends the same way, whatever the pair.
+ */
+const WRITE_RACE: ReadonlySet<CustomerMapRefusal> = new Set<CustomerMapRefusal>(["unsigned", "bad_signature"]);
+
 const DONE: Promise<void> = Promise.resolve();
 
 /**
@@ -117,8 +126,8 @@ export class CustomerMapPull {
   private highest: SeenMap | null = null;
   /** The last refusal logged (its code, problem and the read's digest), so a refused text is logged once. */
   private lastRefused: string | null = null;
-  /** Whether the last refusal logged has been logged as an error (a bad signature is a warning at first). */
-  private escalated = false;
+  /** How many checks in a row have ended in a write-race refusal (`WRITE_RACE`). */
+  private raceRefusals = 0;
   private running: Promise<PullResult> | null = null;
 
   constructor(private readonly deps: CustomerMapPullDeps) {}
@@ -151,11 +160,12 @@ export class CustomerMapPull {
   private async checkNow(): Promise<PullResult> {
     let attempt = await this.attempt();
     // The host application writes the map and its signature one after the
-    // other: a read between the two does not verify. Both are read once more
-    // at once before the pair is refused.
-    if (attempt.kind === "refused" && attempt.refusal.code === "bad_signature") attempt = await this.attempt();
+    // other: a read between the two finds no signature, or the old one. Both
+    // are read once more at once before the pair is refused.
+    if (attempt.kind === "refused" && WRITE_RACE.has(attempt.refusal.code)) attempt = await this.attempt();
     if (attempt.kind === "unchanged") {
       this.lastRefused = null;
+      this.raceRefusals = 0;
       return { outcome: "unchanged", applying: DONE };
     }
     if (attempt.kind === "refused") return this.refused(attempt.refusal, attempt.read);
@@ -211,6 +221,7 @@ export class CustomerMapPull {
     this.inForce = taken;
     this.highest = { serial: taken.map.serial, digest: taken.digest };
     this.lastRefused = null;
+    this.raceRefusals = 0;
     info(previous === undefined ? "Customer map taken" : "Customer map changed: applying it", {
       serial: taken.map.serial,
       ...(previous === undefined ? {} : { previousSerial: previous }),
@@ -229,17 +240,20 @@ export class CustomerMapPull {
 
   /**
    * A refusal: the map in force is kept, and the refusal logged once for each
-   * refused text. A bad signature is logged as a warning the first time (it
-   * may be a map read between its two writes) and as an error if the same
-   * pair is still there at the next read.
+   * refused text. A write-race refusal (no signature, or one that does not
+   * verify) is logged as a warning the first time, since it may be a map read
+   * between its two writes, and as an error once a second check in a row ends
+   * the same way, whatever the pair: a writer who changes the pair before
+   * every read cannot keep it a warning.
    */
   private refused(refusal: CustomerMapRefused, read: MapRead | null): PullResult {
     const seen = `${refusal.code}:${refusal.problem}:${read ? customerMapDigest(`${read.map}\n${read.signature ?? ""}`) : ""}`;
-    const repeated = seen === this.lastRefused;
-    if (repeated && (this.escalated || refusal.code !== "bad_signature")) return { outcome: "refused", applying: DONE };
-    const asError = TRUST_FAILURES.has(refusal.code) && (refusal.code !== "bad_signature" || repeated);
+    const race = WRITE_RACE.has(refusal.code);
+    this.raceRefusals = race ? this.raceRefusals + 1 : 0;
+    const asError = race ? this.raceRefusals >= 2 : TRUST_FAILURES.has(refusal.code);
+    // The same text is logged once; a write-race refusal once more, when it becomes an error.
+    if (seen === this.lastRefused && !(race && this.raceRefusals === 2)) return { outcome: "refused", applying: DONE };
     this.lastRefused = seen;
-    this.escalated = asError;
     (asError ? logError : warn)(
       this.inForce
         ? "Customer map not reloaded: the last good map stays in force"

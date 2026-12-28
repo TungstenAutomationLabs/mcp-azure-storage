@@ -206,11 +206,68 @@ describe("refused maps: the map in force stays in force", () => {
     expect(logged("error", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "wrong_cell" });
   });
 
-  it("refuses an unsigned map", async () => {
+  it("refuses an unsigned map: a warning first (it may be a map whose signature is not written yet), an error once it stays", async () => {
     const s = await withMapInForce();
     s.publish(mapText([mapEntry(B)], 6), null);
     expect(await s.reread()).toBe("refused");
+    expect(logged("warn", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "unsigned", serial: 5 });
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
+    expect(await s.reread()).toBe("refused");
     expect(logged("error", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "unsigned" });
+    expect(await s.reread()).toBe("refused");
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(1);
+    expect(s.registry.match(B.apiKey)).toBeNull();
+  });
+
+  it("reads once more at once when the signature is not there yet, taking the pair once it is written", async () => {
+    const s = await withMapInForce();
+    const next = mapText([mapEntry(A), mapEntry(B)], 6);
+    s.publish(next, null);
+    // The signature is written between the first read and the second.
+    const read = s.blobs.read.bind(s.blobs);
+    let reads = 0;
+    s.blobs.read = async (container: string, blob: string) => {
+      const text = await read(container, blob);
+      if (blob === SIG && ++reads === 1) s.blobs.contents[container][SIG] = signMap(next, signer);
+      return text;
+    };
+    expect(await s.reread()).toBe("applied");
+    expect(s.registry.match(B.apiKey)).not.toBeNull();
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(0);
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
+  });
+
+  it("logs an error at the second bad signature in a row even when the pair changes before every read", async () => {
+    const s = await withMapInForce();
+    const forge = (serial: number) => {
+      const text = mapText([mapEntry(A), mapEntry(B)], serial);
+      s.publish(text, signMap(mapText([mapEntry(A)], serial), signer));
+    };
+    forge(6);
+    expect(await s.reread()).toBe("refused");
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(1);
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
+    forge(7);
+    expect(await s.reread()).toBe("refused");
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(1);
+    forge(8);
+    expect(await s.reread()).toBe("refused");
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(2);
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(1);
+    expect(s.registry.match(B.apiKey)).toBeNull();
+  });
+
+  it("starts counting again after a check that is not a bad signature", async () => {
+    const s = await withMapInForce();
+    const text = mapText([mapEntry(B)], 6);
+    s.publish(text, signMap(mapText([mapEntry(A)], 6), signer));
+    await s.reread();
+    s.publish(mapText([mapEntry(A)], 5));
+    expect(await s.reread()).toBe("unchanged");
+    s.publish(text, signMap(mapText([mapEntry(A)], 6), signer));
+    await s.reread();
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(2);
   });
 
   it("refuses a well signed map whose serial fell, naming the serials", async () => {
