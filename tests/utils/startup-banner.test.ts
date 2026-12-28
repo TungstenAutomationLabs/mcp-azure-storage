@@ -100,6 +100,17 @@ describe("buildStartupBanner with a customer map", () => {
     const text = buildStartupBanner({ ...base, customerMapCustomers: Number.NaN }).join("\n");
     expect(text).toContain("customer map, invalid customers");
   });
+
+  it("says whether the map is signed and read from the set's storage", () => {
+    const line = (o: Partial<Parameters<typeof buildStartupBanner>[0]>) =>
+      buildStartupBanner({ ...base, customerMapCustomers: 2, ...o }).find((l) => l.includes("Customers")) ?? "";
+    expect(line({ customerMapSource: "file", customerMapSigned: false })).toContain("ENABLED (customer map, 2 customers;");
+    expect(line({ customerMapSource: "file", customerMapSigned: true })).toContain("ENABLED (signed customer map, 2 customers;");
+    expect(line({ customerMapSource: "set-storage", customerMapSigned: true }))
+      .toContain("ENABLED (signed customer map from set storage, 2 customers;");
+    expect(line({ customerMapSource: "set-storage", customerMapSigned: false }))
+      .toContain("ENABLED (UNSIGNED customer map from set storage, 2 customers;");
+  });
 });
 
 describe("toSafeInteger", () => {

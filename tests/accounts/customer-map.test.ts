@@ -105,9 +105,9 @@ describe("parseCustomerMap", () => {
     );
   });
 
-  it("refuses more customers than KD_CUSTOMER_MAP_MAX_CUSTOMERS", () => {
+  it("refuses more customers than CUSTOMER_MAP_MAX_CUSTOMERS", () => {
     expect(refusal(mapText([mapEntry(A), mapEntry(B)]), 1)).toContain(
-      "it names 2 customers, more than KD_CUSTOMER_MAP_MAX_CUSTOMERS (1)",
+      "it names 2 customers, more than CUSTOMER_MAP_MAX_CUSTOMERS (1)",
     );
   });
 

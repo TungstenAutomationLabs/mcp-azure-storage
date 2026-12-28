@@ -60,22 +60,48 @@ export function mapText(entries: Record<string, unknown>[], serial = 1): string 
   return JSON.stringify({ version: 1, serial, customers: entries });
 }
 
-/** Settings for tests: short intervals, the defaults otherwise. */
+/** Settings for tests: short intervals, the defaults otherwise (the file source, unsigned). */
 export function testSettings(overrides: Partial<CustomerSettings> = {}): CustomerSettings {
   return {
+    source: "file",
     mapFile: "/unused/in/unit/tests.json",
     storagePrefix: "kdc",
     maxCustomers: 50,
     mapMaxBytes: 1_048_576,
     reloadIntervalMs: 30_000,
+    rereadIntervalMs: 60_000,
+    mapReadTimeoutMs: 2_000,
+    publicKeys: null,
+    cellId: null,
+    allowUnsigned: false,
     secretCacheMs: 300_000,
     vaultTimeoutMs: 2_000,
     vaultConcurrency: 4,
     accountItemName: ACCOUNT_KEY_SECRET,
     apiKeyMinLength: 32,
     managedIdentityClientId: undefined,
+    oldSettingNames: [],
     ...overrides,
   };
+}
+
+/** An in-memory stand-in for the server's own account's blobs: containers of named texts (mutable). */
+export function fakeBlobs(contents: Record<string, Record<string, string | Error>> = {}): {
+  contents: Record<string, Record<string, string | Error>>;
+  reads: Array<{ container: string; blob: string }>;
+  read(container: string, blob: string): Promise<string | null>;
+} {
+  const blobs = {
+    contents,
+    reads: [] as Array<{ container: string; blob: string }>,
+    async read(container: string, blob: string): Promise<string | null> {
+      blobs.reads.push({ container, blob });
+      const value = blobs.contents[container]?.[blob];
+      if (value instanceof Error) throw value;
+      return value ?? null;
+    },
+  };
+  return blobs;
 }
 
 /** What a stand-in vault holds: a value, or the error its read fails with. */

@@ -2,8 +2,9 @@
  * The customer map: which customers this server serves, and where each
  * customer's secrets are kept.
  *
- * The map is a JSON file the deployment mounts and names with
- * `KD_CUSTOMER_MAP_FILE`. The server reads only what it needs from each
+ * The map is JSON: a file the deployment mounts (`CUSTOMER_MAP_FILE`), or
+ * `map.json` in the server's own storage account (`CUSTOMER_MAP_SOURCE=set-storage`,
+ * accounts/customer-map-blob). The server reads only what it needs from each
  * customer entry and ignores the rest:
  *
  *  - `id`: the customer's id, from which its storage account name is derived
@@ -19,9 +20,9 @@
  * derived storage account name. Messages name the field and the rule, never a
  * value from the file.
  *
- * Unsigned for now: the file is trusted as the deployment that mounts it is.
- * A signature check arrives with a later release, with its public key as a
- * setting.
+ * This module checks what the map says. Whether it is taken at all (its
+ * signature, the set it is signed for, its serial) is decided first, in
+ * accounts/customer-map-trust.
  *
  * @module accounts/customer-map
  */
@@ -66,9 +67,13 @@ export interface CustomerMap {
 
 /** A map that cannot be served: names the field or the rule, never a value from the file. */
 export class CustomerMapError extends Error {
+  /** The problem alone, without the leading words: a field or a rule, never a value. */
+  readonly problem: string;
+
   constructor(problem: string) {
     super(`The customer map is refused: ${problem}`);
     this.name = "CustomerMapError";
+    this.problem = problem;
   }
 }
 
@@ -85,7 +90,7 @@ function problemsOf(error: z.ZodError): string {
  *
  * @param text          - The map file's text.
  * @param maxCustomers  - The most customers a map may name.
- * @param storagePrefix - The customer storage prefix (KD_CUSTOMER_STORAGE_PREFIX),
+ * @param storagePrefix - The customer storage prefix (CUSTOMER_STORAGE_PREFIX),
  *   to check that no two customers derive the same account name.
  * @returns The checked map.
  * @throws {CustomerMapError} On anything wrong.
@@ -102,7 +107,7 @@ export function parseCustomerMap(text: string, maxCustomers: number, storagePref
   const { serial, customers } = parsed.data;
   if (customers.length > maxCustomers) {
     throw new CustomerMapError(
-      `it names ${customers.length} customers, more than KD_CUSTOMER_MAP_MAX_CUSTOMERS (${maxCustomers})`,
+      `it names ${customers.length} customers, more than CUSTOMER_MAP_MAX_CUSTOMERS (${maxCustomers})`,
     );
   }
 

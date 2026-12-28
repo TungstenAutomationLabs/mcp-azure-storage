@@ -43,10 +43,21 @@ export interface StartupBannerOptions {
   /** DISABLED_TOOLS entries that match no tool (reported as a warning). */
   disabledUnknownCount: number;
   /**
-   * How many customers the customer map names, when KD_CUSTOMER_MAP_FILE is
-   * set; omitted or null without a map (no line is printed, as before).
+   * How many customers the customer map names, when a map is set; omitted or
+   * null without a map (no line is printed, as before).
    */
   customerMapCustomers?: number | null;
+  /** Where the map is read from: a file (the default) or the set's storage. */
+  customerMapSource?: "file" | "set-storage";
+  /** Whether the map's signature is checked. */
+  customerMapSigned?: boolean;
+}
+
+/** The customer map's description on the banner: allowlisted words only. */
+function customerMapWords(source: "file" | "set-storage" | undefined, signed: boolean | undefined): string {
+  const from = source === "set-storage" ? " from set storage" : "";
+  if (signed) return `signed customer map${from}`;
+  return source === "set-storage" ? `UNSIGNED customer map${from}` : "customer map";
 }
 
 /**
@@ -103,7 +114,8 @@ export function buildStartupBanner(o: StartupBannerOptions): string[] {
     `   Upload limit : ${mib(o.maxUploadBytes)}mb (streaming to Azure)`,
   );
   if (o.customerMapCustomers !== undefined && o.customerMapCustomers !== null) {
-    lines.push(`   Customers    : ENABLED (customer map, ${int(o.customerMapCustomers)} customers; each key opens its own account)`);
+    const map = customerMapWords(o.customerMapSource, o.customerMapSigned);
+    lines.push(`   Customers    : ENABLED (${map}, ${int(o.customerMapCustomers)} customers; each key opens its own account)`);
   }
   const unknownCount = toSafeInteger(o.disabledUnknownCount) ?? 0;
   if (o.disabledKnownTools.length > 0 || unknownCount > 0) {

@@ -3,7 +3,7 @@
 This document lists the open-source libraries used by **mcp-azure-storage**,
 together with their resolved versions and licence identifiers.
 
-> **Generated:** 2026-12-27, from the installed dependency tree (`package-lock.json`) of v1.6.0
+> **Generated:** Dec 28, 2026, from the installed dependency tree (`package-lock.json`) of v1.7.0
 > **Project licence:** Apache-2.0 (see [LICENSE](LICENSE))
 
 ---
@@ -19,7 +19,11 @@ together with their resolved versions and licence identifiers.
 All licences listed below are permissive and compatible with the project's
 Apache-2.0 licence. Every package in the installed tree, direct and
 transitive, carries one of MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause
-or 0BSD (checked on Dec 27, 2026).
+or 0BSD (checked on Dec 28, 2026). The one 0BSD package is `tslib`, which
+every Azure SDK package depends on.
+
+v1.7.0 adds no package: the customer map's ML-DSA-87 signature is checked
+with Node.js's own `node:crypto` (OpenSSL 3.5, bundled with Node.js 26).
 
 Vite is held at 7.x: Vite 8 depends on `lightningcss`, which is licensed
 under MPL-2.0, a weak copyleft licence outside this project's permissive-only

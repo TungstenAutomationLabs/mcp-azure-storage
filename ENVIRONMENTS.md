@@ -234,14 +234,18 @@ Leave both `AZURE_STORAGE_ACCOUNT_NAME` and `AZURE_STORAGE_ACCOUNT_KEY` **unset*
 
 ## Serving Several Customers from One Environment
 
-One deployment can serve many customers, each from its own storage account, instead of one deployment per customer: set `KD_CUSTOMER_MAP_FILE` to a customer map file and each customer's own key opens that customer's account alone (the README's [Serving several customers](README.md#serving-several-customers-customer-map) section has the details). Adding, freezing or removing a customer is a change to the map, with no deploy.
+One deployment can serve many customers, each from its own storage account, instead of one deployment per customer: give it a customer map and each customer's own key opens that customer's account alone (the README's [Serving several customers](README.md#serving-several-customers-customer-map) section has the details). Adding, freezing or removing a customer is a change to the map, with no deploy. The map is a mounted file (`CUSTOMER_MAP_FILE`), or it is read from the server's own storage account (`CUSTOMER_MAP_SOURCE=set-storage`), signed, and taken with no restart.
 
 The bundled `infra/main.bicep` does not set this up: it deploys a server for one account. A deployment that serves several customers provides, in its own infrastructure:
 
-1. **The map file**, mounted into the container (for example from a secret volume), and `KD_CUSTOMER_MAP_FILE` set to its path. The server reloads it when it changes.
+1. **The map**, either:
+   - **a map file**, mounted into the container (for example from a secret volume), with `CUSTOMER_MAP_FILE` set to its path. The server reloads it when it changes. To require its signature too, mount `map.json.jws` beside it and set `CUSTOMER_MAP_PUBLIC_KEYS` and `CUSTOMER_MAP_CELL_ID`; or
+   - **the set's storage**: `CUSTOMER_MAP_SOURCE=set-storage`, `CUSTOMER_MAP_PUBLIC_KEYS` (the host application's ML-DSA-87 public keys, a JWKS) and `CUSTOMER_MAP_CELL_ID` (the set's id). The host application writes `map.json` and `map.json.jws` into the container `kd-customer-map` of the server's own storage account, and keeps the highest serial it has taken in `kd-customer-map-seen/<cell id>.json`. The server reads both with its own account's key (or managed identity); it needs no new grant. Give write on `kd-customer-map` only to the identity that publishes the map.
 2. **The server's managed identity** with read (`get`) on exactly two secrets in each customer's own Key Vault (frozen customers included: a frozen customer's key is still read, to compare it with the others): the customer's key to the server (the name the map gives in `secrets.storageServerKey`) and its storage account key (`storage-account-key`, or `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET`). Set `AZURE_CLIENT_ID` to the identity's client id when it is user-assigned.
-3. **Each customer's storage account**, named by the rule the map's ids follow: `KD_CUSTOMER_STORAGE_PREFIX` (default `kdc`), then the end of the customer's id.
-4. **The server's own account and key** (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `MCP_API_KEY`) as for any deployment, for the host application's own data such as a shared work queue.
+3. **Each customer's storage account**, named by the rule the map's ids follow: `CUSTOMER_STORAGE_PREFIX` (default `kdc`), then the end of the customer's id.
+4. **The server's own account and key** (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `MCP_API_KEY`) as for any deployment, for the host application's own data such as a shared work queue and, with the set-storage source, the map.
+
+**Upgrading from v1.6.0.** Nothing needs to change: a deployment that sets `KD_CUSTOMER_MAP_FILE`, `KD_CUSTOMER_STORAGE_PREFIX` and `AZURE_CLIENT_ID` keeps working, with one warning at start-up for each `KD_` name. Rename those settings (drop the `KD_` prefix) when the deployment's templates next change. To move a set from the map file to the set's storage, write the signed map into `kd-customer-map` first, then set the three set-storage settings above (and remove the map file's mount): until a good map is read, the server serves its own account and no customer.
 
 Different environments (dev, test, prod) each have their own map, vaults and accounts; nothing is shared between them.
 
@@ -265,11 +269,17 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `TLS_MIN_VERSION` | No | `azd env set` | Minimum TLS version: `TLSv1.2` or `TLSv1.3` (default). Keep `TLSv1.3`: TLS 1.2 cannot carry hybrid post-quantum key exchange. |
 | `TRUST_PROXY_HOPS` | No | `azd env set` | Trusted proxy hops. Default: `0` with TLS, `1` without. Set `2` for CDN + Container Apps. |
 | `OTEL_SCRUB_HMAC_KEY` | No | `azd env set` | HMAC key for resource name correlation in telemetry (replaces names with deterministic hashes). Use a key of 32 random bytes. |
-| `KD_CUSTOMER_MAP_FILE` | No | Container settings | The customer map file; set it to serve several customers, each from its own account. Unset (default): the server serves its own account alone. |
-| `KD_CUSTOMER_STORAGE_PREFIX` | No | Container settings | Prefix of each customer's storage account name (default `kdc`). |
-| `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). |
-| `CUSTOMER_MAP_MAX_BYTES` | No | Container settings | The largest map file read (default `1048576`). |
-| `CUSTOMER_MAP_RELOAD_SECONDS` | No | Container settings | How often the map is checked for a change (default `30`). |
+| `CUSTOMER_MAP_SOURCE` | No | Container settings | Where the map is read from: `file` (default) or `set-storage` (the server's own storage account, signed). Old name `KD_CUSTOMER_MAP_SOURCE`. |
+| `CUSTOMER_MAP_FILE` | No | Container settings | The customer map file; set it to serve several customers, each from its own account. Unset (default, with the file source): the server serves its own account alone. Old name `KD_CUSTOMER_MAP_FILE`. |
+| `CUSTOMER_MAP_PUBLIC_KEYS` | With `set-storage` | Container settings | The ML-DSA-87 public keys (a JWKS) a map's signature is checked with. With a map file, setting it requires `<file>.jws`. Old name `KD_CUSTOMER_MAP_PUBLIC_KEYS`. |
+| `CUSTOMER_MAP_CELL_ID` | With `set-storage` or public keys | Container settings | The set's id a signed map must name. Old name `KD_CELL_ID`. |
+| `CUSTOMER_MAP_REREAD_SECONDS` | No | Container settings | How often the map is read again from the set's storage (default `60`). Old name `KD_CUSTOMER_MAP_REREAD_SECONDS`. |
+| `CUSTOMER_MAP_READ_TIMEOUT_MS` | No | Container settings | The longest one read from the set's storage may take (default `10000`). |
+| `CUSTOMER_MAP_ALLOW_UNSIGNED` | No | Container settings | `true` lets the set-storage source take an unsigned map, for local development (default `false`; refused when `NODE_ENV=production`). |
+| `CUSTOMER_STORAGE_PREFIX` | No | Container settings | Prefix of each customer's storage account name (default `kdc`). Old name `KD_CUSTOMER_STORAGE_PREFIX`. |
+| `CUSTOMER_MAP_MAX_CUSTOMERS` | No | Container settings | The most customers one map may name (default `50`). Old name `KD_CUSTOMER_MAP_MAX_CUSTOMERS`. |
+| `CUSTOMER_MAP_MAX_BYTES` | No | Container settings | The largest map, signature or serial record read (default `1048576`). |
+| `CUSTOMER_MAP_RELOAD_SECONDS` | No | Container settings | How often a map file is checked for a change, and due secrets are read again (default `30`). |
 | `CUSTOMER_SECRET_CACHE_SECONDS` | No | Container settings | How long customers' secrets are used before they are read again (default `300`; longer than the reload interval plus twice the vault timeout). |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | No | Container settings | The longest one Key Vault read may take (default `10000`). |
 | `CUSTOMER_VAULT_CONCURRENCY` | No | Container settings | How many customers' vaults are read at once (default `4`). |

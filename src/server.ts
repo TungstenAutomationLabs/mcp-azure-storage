@@ -71,11 +71,13 @@ export const disabledToolNames = parseDisabledTools(process.env.DISABLED_TOOLS);
 const tlsConfig: TlsConfig | null = getTlsConfig();
 
 // -- Customer map (optional) ----------------------------------------------------
-// With KD_CUSTOMER_MAP_FILE set, the server also serves each customer's own
-// storage account, to requests presenting that customer's own key (see
-// accounts/). The map is read and checked here, before the server listens: a
-// map that fails stops the server. Without the setting the server serves its
-// own account alone.
+// With a customer map (CUSTOMER_MAP_FILE, or CUSTOMER_MAP_SOURCE=set-storage),
+// the server also serves each customer's own storage account, to requests
+// presenting that customer's own key (see accounts/). The map is read and
+// checked here, before the server listens: a map file that fails stops the
+// server; a map in the set's storage that fails leaves no customer served
+// until a good one is read. Without a map the server serves its own account
+// alone.
 const customerSettings = getCustomerSettings();
 const customerMode: CustomerMode | null = customerSettings ? await startCustomerMode(customerSettings) : null;
 const customerKeys = customerMode ? customerMode.registry : null;
@@ -448,6 +450,9 @@ function printStartupBanner(): void {
     disabledKnownTools: disabled.known,
     disabledUnknownCount: disabled.unknownCount,
     customerMapCustomers: customerMode ? customerMode.mappedCustomers : null,
+    customerMapSource: customerSettings?.source,
+    // Signed: every map taken must carry a signature that verifies.
+    customerMapSigned: customerSettings ? customerSettings.publicKeys !== null && !customerSettings.allowUnsigned : undefined,
   });
   for (const line of lines) {
     console.log(line);
@@ -473,7 +478,7 @@ function shutdown(signal: string) {
     certWatcher = null;
   }
 
-  // Stop reloading the customer map if active
+  // Stop reading the customer map if active
   customerMode?.stop();
 
   httpServer.close(() => {
