@@ -1,33 +1,29 @@
 /**
- * Reading the customer map file, and reloading it when it changes.
+ * Reading the customer map from a file the deployment mounts (the file
+ * source, `CUSTOMER_MAP_FILE`, the default).
  *
  * The file must be a regular file (checked before it is opened, so a FIFO is
  * never opened) and is read asynchronously through one handle, at most
  * `CUSTOMER_MAP_MAX_BYTES` (a file that grows while it is read is refused,
- * never read whole). It is checked for a change every
- * `CUSTOMER_MAP_RELOAD_SECONDS` by comparing a digest of its content, which
- * also catches a mounted volume whose file is swapped by a link change. A
- * changed map is checked whole before it is applied; a map that fails the
- * check, or a file that cannot be read, leaves the last good map in force and
- * is logged once (the problem's field and rule, never the file's location or
- * content). Each tick also reads again the customer secrets that are due.
- *
- * A map whose serial is lower than the one applied is applied, with a
- * warning: this release does not yet require serials to rise (a later
- * release, which signs the map, does).
+ * never read whole). When signed maps are required of the file
+ * (`CUSTOMER_MAP_PUBLIC_KEYS` set), its signature is read from the file
+ * beside it, `<file>.jws`, by the same rules; without public keys the
+ * signature file is not read, and the map is trusted as the deployment that
+ * mounts it is (as in v1.6.0). The map is read again every
+ * `CUSTOMER_MAP_RELOAD_SECONDS` (accounts/customer-map-pull). Messages name
+ * the setting and the rule, never the file's location or content.
  *
  * @module accounts/customer-map-file
  */
 
-import crypto from "node:crypto";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import { resolve } from "node:path";
-import { info, warn } from "../utils/otel-logger.js";
-import { CustomerMapError, parseCustomerMap, type CustomerMap } from "./customer-map.js";
-import type { CustomerRegistry } from "./customer-registry.js";
+import { CustomerMapError } from "./customer-map.js";
+import type { CustomerMapSource } from "./customer-map-pull.js";
+import { CustomerMapRefused, type MapRead } from "./customer-map-trust.js";
 import type { CustomerSettings } from "./customer-settings.js";
 
-const UNREADABLE = "KD_CUSTOMER_MAP_FILE cannot be read: it is not there, or not a regular file";
+const UNREADABLE = "CUSTOMER_MAP_FILE cannot be read: it is not there, or not a regular file";
 const TOO_LARGE = "the file is larger than CUSTOMER_MAP_MAX_BYTES";
 
 /** The size of each read from the map file. */
@@ -85,116 +81,33 @@ export async function readCustomerMapFile(file: string, maxBytes: number): Promi
   }
 }
 
-/** Read and check the map at start-up; rejects with `CustomerMapError` so the server does not start. */
-export async function loadCustomerMap(settings: CustomerSettings): Promise<{ map: CustomerMap; text: string }> {
-  const text = await readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
-  return { map: parseCustomerMap(text, settings.maxCustomers, settings.storagePrefix), text };
-}
-
-/** The reload loop's handle. */
-export interface CustomerMapWatcher {
-  /** Run one tick now: reload the map if it changed, then read due secrets. */
-  check(): Promise<void>;
-  /** Stop the loop. */
-  stop(): void;
-}
-
-/** SHA-256 of a map's text, to tell when it changes. */
-function digestOf(text: string): string {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-/** The message of a map problem, safe to log (it names fields and rules only). */
-function problemOf(err: unknown): string {
-  return err instanceof CustomerMapError ? err.message : "The customer map is refused: it could not be checked";
-}
-
 /**
- * Check the map every reload interval and apply it when it changes.
+ * The map file and, when `withSignature`, its signature in `<file>.jws`. A
+ * signature file that is not there (or not a regular file) gives no
+ * signature, which the trust check then refuses as unsigned; one larger than
+ * `CUSTOMER_MAP_MAX_BYTES` is refused as unreadable.
  *
- * @param settings    - The customer map settings.
- * @param registry    - The registry to apply maps to.
- * @param initial     - The map applied at start-up, and its text.
+ * @param settings      - The customer map settings (the file and the byte limit).
+ * @param withSignature - Whether to read the signature beside the map.
  */
-export function watchCustomerMap(
-  settings: CustomerSettings,
-  registry: CustomerRegistry,
-  initial: { map: CustomerMap; text: string },
-): CustomerMapWatcher {
-  let applied = digestOf(initial.text);
-  let appliedSerial = initial.map.serial;
-  let refused: string | null = null;
-  let lastProblem: string | null = null;
-  let reading = false;
-
-  function report(problem: string): void {
-    if (problem === lastProblem) return;
-    lastProblem = problem;
-    warn("Customer map not reloaded: the last good map stays in force", { problem });
-  }
-
-  /**
-   * Reload the map if it changed. Returns the reads that applying it started,
-   * if any, without waiting for them (wrapped, so awaiting this does not).
-   * One reload at a time: a tick that finds one running skips the file.
-   */
-  async function reload(): Promise<{ applying: Promise<void> } | null> {
-    if (reading) return null;
-    reading = true;
-    try {
-      let text: string;
-      try {
-        text = await readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
-      } catch (err: unknown) {
-        report(problemOf(err));
-        return null;
-      }
-      const digest = digestOf(text);
-      if (digest === applied) {
-        lastProblem = null;
-        return null;
-      }
-      if (digest === refused) return null;
-      let map: CustomerMap;
-      try {
-        map = parseCustomerMap(text, settings.maxCustomers, settings.storagePrefix);
-      } catch (err: unknown) {
-        refused = digest;
-        report(problemOf(err));
-        return null;
-      }
-      if (map.serial < appliedSerial) {
-        warn("Customer map serial went down: applied all the same in this release", {
-          serial: map.serial,
-          previousSerial: appliedSerial,
-        });
-      }
-      applied = digest;
-      appliedSerial = map.serial;
-      refused = null;
-      lastProblem = null;
-      info("Customer map changed: applying it", { serial: map.serial });
-      // Applying drops customers at once; it does not wait for the vault reads.
-      return { applying: registry.applyMap(map) };
-    } finally {
-      reading = false;
-    }
-  }
-
-  async function check(): Promise<void> {
-    // Vault reads are not waited for before the next tick: the registry's one
-    // queue reads each customer once at a time, healthy customers first.
-    const reloaded = await reload();
-    await Promise.all([reloaded?.applying, registry.refreshDue()]);
-  }
-
-  const timer = setInterval(() => {
-    void check();
-  }, settings.reloadIntervalMs);
-  timer.unref();
-
+export function fileMapSource(settings: CustomerSettings, withSignature: boolean): CustomerMapSource {
   return {
-    check,
-    stop: () => clearInterval(timer),
+    kind: "file",
+    async read(): Promise<MapRead> {
+      try {
+        const map = await readCustomerMapFile(settings.mapFile, settings.mapMaxBytes);
+        let signature: string | null = null;
+        if (withSignature) {
+          try {
+            signature = await readCustomerMapFile(`${settings.mapFile}.jws`, settings.mapMaxBytes);
+          } catch (err: unknown) {
+            if (!(err instanceof CustomerMapError) || err.problem !== UNREADABLE) throw err;
+          }
+        }
+        return { map, signature };
+      } catch (err: unknown) {
+        throw new CustomerMapRefused("unreadable", err instanceof CustomerMapError ? err.problem : UNREADABLE);
+      }
+    },
   };
 }

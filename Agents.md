@@ -69,7 +69,7 @@ Azure Storage SDK
 | `src/utils/` | Shared helpers (errors, formatting, security, metrics, TLS, PII scrubbing) |
 | `src/resources/` | MCP resources (read-only, URI-addressed data) |
 | `src/middleware/` | Express middleware (API key auth, which chooses the request's account) |
-| `src/accounts/` | Several customers' accounts: customer map, Key Vault reads, the request's account |
+| `src/accounts/` | Several customers' accounts: customer map (from a file or the set's storage), its ML-DSA-87 signature, Key Vault reads, the request's account |
 | `src/config.ts` | Singleton storage config from env vars, per-account helpers |
 | `src/mcp-server.ts` | Per-request MCP server and the POST /mcp handler |
 | `src/upload-route.ts` | POST /upload streaming route |

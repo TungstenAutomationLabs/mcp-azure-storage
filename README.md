@@ -14,7 +14,7 @@ Deploys to **Azure Container Apps** with automatic HTTPS, user-assigned managed 
 - **URL-based upload** — `blob-upload-from-url` tool fetches files server-side (no base64 through LLM context)
 - **Dual-mode transport** — stateful sessions for MCP clients + stateless one-shot for HTTP testing
 - **API key authentication** with constant-time comparison (X-API-Key header or Bearer token)
-- **Several customers from one server** (optional) -- with a customer map, each customer's own key opens that customer's own storage account alone, its secrets read from its own Key Vault; adding a customer needs no deploy (see [Serving several customers](#serving-several-customers-customer-map))
+- **Several customers from one server** (optional) -- with a customer map, each customer's own key opens that customer's own storage account alone, its secrets read from its own Key Vault; adding a customer needs no deploy. The map is a mounted file, or is read from the server's own storage account and checked with a post-quantum signature (ML-DSA-87, FIPS 204), so adding a customer needs no restart either (see [Serving several customers](#serving-several-customers-customer-map))
 - **Rate limiting** — per-endpoint budgets with API-key-aware identity; configurable window and max requests
 - **Security headers** via Helmet
 - **Session TTL** — automatic cleanup of idle sessions (30 min)
@@ -83,9 +83,14 @@ mcp-azure-storage/
 │   ├── accounts/                  # Several customers' accounts (customer map, optional)
 │   │   ├── request-account.ts     # The account a request is served against, chosen by its key
 │   │   ├── customer-settings.ts   # Customer map settings and their defaults
+│   │   ├── setting-names.ts       # Settings renamed in v1.7.0, read under their old KD_ names too
 │   │   ├── customer-account-name.ts # A customer's storage account name, derived from its id
 │   │   ├── customer-map.ts        # Customer map check (the fields the server reads)
-│   │   ├── customer-map-file.ts   # Map file reading and reload on change
+│   │   ├── customer-map-signature.ts # ML-DSA-87 detached JWS check (post-quantum, FIPS 204)
+│   │   ├── customer-map-trust.ts  # Whether a map is taken: signature, set, entries, server's account
+│   │   ├── customer-map-file.ts   # The file source: the map file and its signature beside it
+│   │   ├── customer-map-blob.ts   # The set-storage source: map, signature and kept serial, bounded reads
+│   │   ├── customer-map-pull.ts   # Reading the map again, serials, fail closed, the reading loop
 │   │   ├── customer-registry.ts   # Customers' secrets, expiry, key matching, refusals
 │   │   ├── customer-mode.ts       # Start-up wiring for the customer map
 │   │   └── vault-secrets.ts       # Key Vault reads with the server's managed identity
@@ -142,8 +147,11 @@ mcp-azure-storage/
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
 │   ├── tls-server.test.ts         # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
+│   ├── fixtures/
+│   │   └── signed-customer-map.json # A map signed by the host application's own code (synthetic)
 │   ├── helpers/
-│   │   ├── customer-fixtures.ts   # Synthetic customers, maps and an in-memory vault
+│   │   ├── customer-fixtures.ts   # Synthetic customers, maps, an in-memory vault and blob store
+│   │   ├── map-signing.ts         # Signs test maps as the host application does (ML-DSA-87)
 │   │   ├── mcp-test-harness.ts    # Stateless MCP endpoint + SSE-aware helpers
 │   │   ├── server-process.ts      # Child-process server launcher for security tests
 │   │   └── tls-cert-helper.ts     # Self-signed certificate generator for TLS tests
@@ -151,9 +159,14 @@ mcp-azure-storage/
 │   │   ├── account-isolation.test.ts    # Every tool, resource, SAS and upload reaches the key's own account alone
 │   │   ├── customer-account-name.test.ts # Account name rule
 │   │   ├── customer-map.test.ts         # Map check and refusals
-│   │   ├── customer-map-file.test.ts    # Map file reading and reload
+│   │   ├── customer-map-signature.test.ts # Signature check, the host application's own signed map, key lists
+│   │   ├── customer-map-trust.test.ts   # Unsigned, forged, unknown key, another set's map, server's account
+│   │   ├── customer-map-file.test.ts    # Map file reading and reload, signed map files
+│   │   ├── customer-map-blob.test.ts    # Set-storage reads: bounded, missing, unreadable, kept serial
+│   │   ├── customer-map-pull.test.ts    # Added, removed, frozen with no restart; serials; fail closed
+│   │   ├── customer-mode.test.ts        # Start-up: file and set-storage sources, old setting names
 │   │   ├── customer-registry.test.ts    # Secrets, expiry, removal, freezing, failed reads, repeated keys
-│   │   ├── customer-settings.test.ts    # Settings and defaults
+│   │   ├── customer-settings.test.ts    # Settings, defaults, set-storage rules, renamed settings
 │   │   └── vault-secrets.test.ts        # Key Vault reader (identity, time limit, bounded failures)
 │   ├── middleware/
 │   │   ├── api-key.test.ts        # API key auth tests (503/401/403/pass-through)
@@ -188,6 +201,7 @@ mcp-azure-storage/
 │   │   └── tls.test.ts                 # TLS option creation and validation tests
 │   └── integration/
 │       ├── blob-integration.test.ts               # Azurite blob CRUD smoke test
+│       ├── customer-map-blob-integration.test.ts  # Azurite: the map from set storage, signed, bounded reads
 │       ├── queue-integration.test.ts              # Azurite queue CRUD smoke test
 │       ├── routes-integration.test.ts             # Azurite: the /mcp and /upload routes as mounted
 │       ├── table-integration.test.ts              # Azurite table CRUD smoke test
@@ -610,7 +624,7 @@ Then upload directly to Azure Blob Storage using the SAS token from the response
 
 ## Serving several customers (customer map)
 
-By default the server serves one storage account with one key. With `KD_CUSTOMER_MAP_FILE` set, one server also serves every customer named in a **customer map file**, each from its **own storage account**, with its secrets kept in its **own Key Vault**. Shared processing, separate data: a customer is added, frozen or removed by changing the map, with no deploy. Without the setting nothing below applies and the server behaves exactly as before (v1.5.1).
+By default the server serves one storage account with one key. With a **customer map**, one server also serves every customer the map names, each from its **own storage account**, with its secrets kept in its **own Key Vault**. Shared processing, separate data: a customer is added, frozen or removed by changing the map, with no deploy. The map is a file the deployment mounts (`CUSTOMER_MAP_FILE`), or it is read from the server's own storage account (`CUSTOMER_MAP_SOURCE=set-storage`), where a new signed map is taken with no restart either. Without a map nothing below applies and the server behaves exactly as before (v1.5.1).
 
 ### Which account a request reaches
 
@@ -618,7 +632,7 @@ The key a request presents decides its account, and nothing else can:
 
 | Key presented | Account served | Notes |
 |---|---|---|
-| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Unchanged: for the host application's own data, such as a shared work queue. |
+| `MCP_API_KEY` | The server's own account (`AZURE_STORAGE_ACCOUNT_NAME`) | Unchanged: for the host application's own data, such as a shared work queue (and, with `CUSTOMER_MAP_SOURCE=set-storage`, the customer map). |
 | A customer's own key | That customer's own account alone | Every tool, resource, signed link (SAS), queue call and `POST /upload`. |
 | Any other key | None: HTTP 401 | Also a customer that is frozen, removed, or whose secrets cannot be read. |
 
@@ -626,7 +640,7 @@ The key a request presents decides its account, and nothing else can:
 
 ### The customer map
 
-A JSON file, usually a mounted volume. The server reads these fields of each customer and ignores the rest:
+JSON. The server reads these fields of each customer and ignores the rest:
 
 ```json
 {
@@ -645,12 +659,42 @@ A JSON file, usually a mounted volume. The server reads these fields of each cus
 
 | Field | Meaning |
 |---|---|
-| `id` | The customer's id: `t_` and 26 lower-case letters and digits. Its storage account name is derived from it: `KD_CUSTOMER_STORAGE_PREFIX`, then the id's last (24 - prefix length) characters (with `kdc`, the example above is `kdc8a7k3m9q2w4e6r8t0y2u4`). |
+| `id` | The customer's id: `t_` and 26 lower-case letters and digits. Its storage account name is derived from it: `CUSTOMER_STORAGE_PREFIX`, then the id's last (24 - prefix length) characters (with `kdc`, the example above is `kdc8a7k3m9q2w4e6r8t0y2u4`). |
 | `state` | `active` or `frozen`. A frozen customer is not served. |
 | `vault` | The customer's own Key Vault. No two customers may share one, nor derive the same account name. |
 | `secrets.storageServerKey` | The name of the secret in that vault holding the customer's own key to this server. A customer without it has no storage and is not served. |
 
-The map is checked whole: one wrong entry refuses the whole map. At start-up a map that fails, or a file that cannot be read, stops the server. It is then checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS`; a changed map is applied at once (a customer removed or frozen stops being served in the same step), while a changed map that fails its check leaves the last good map in force and is logged once. The map is not signed yet, and a map whose `serial` is lower than the last one is applied with a warning; a later release signs the map, requires serials to rise and adds its public key as a setting. Until then, protect the file as you protect the server's own settings.
+The map is checked whole: one wrong entry refuses the whole map. No customer's derived account may be the server's own account (`AZURE_STORAGE_ACCOUNT_NAME`), so a customer's key can never open the account that holds the server's own data.
+
+### Where the map is read from
+
+| `CUSTOMER_MAP_SOURCE` | Where | Read again | At start-up, a map that cannot be read or is refused |
+|---|---|---|---|
+| `file` (the default) | `CUSTOMER_MAP_FILE`, usually a mounted volume; with `CUSTOMER_MAP_PUBLIC_KEYS` set, its signature in `<file>.jws` beside it | Checked for a change every `CUSTOMER_MAP_RELOAD_SECONDS` | Stops the server, as a missing account setting does |
+| `set-storage` | `map.json` and its signature `map.json.jws` in the container `kd-customer-map` of the server's own storage account, read with the server's own key (or its managed identity with `AZURE_USE_MANAGED_IDENTITY=true`) at its own address (`AZURE_BLOB_SERVICE_URL` when set) | Every `CUSTOMER_MAP_REREAD_SECONDS` | The server starts and serves its own account; no customer is served until a good map is read |
+
+With `set-storage`, whoever may write the container `kd-customer-map` changes the map with no deploy and no restart, so the map read from it must be signed (below). That is more than the identity that publishes the map: anyone with write access to the account, and every holder of `MCP_API_KEY` (the server's own blob tools reach its own account), can write it too. The signature is what stops them changing what the map says, so keep `MCP_API_KEY` to the host application's own processes, as before. The server only reads the container: it needs nothing beyond the access it already has to its own account. Every read (the map, its signature and the serial record below) is bounded at `CUSTOMER_MAP_MAX_BYTES` (only that many bytes and one more are asked for) and at `CUSTOMER_MAP_READ_TIMEOUT_MS`.
+
+### Signed maps
+
+The host application signs the map's exact bytes with **ML-DSA-87** (FIPS 204) and keeps the signature beside it as a detached compact JWS (`<header>..<signature>`, RFC 7515 appendix F). The server checks it offline against the public keys in `CUSTOMER_MAP_PUBLIC_KEYS`: a JWKS, as the host application publishes it, `{"keys":[{"kty":"AKP","alg":"ML-DSA-87","pub":"<base64url>","kid":"<thumbprint>","use":"sig"}]}`. A map is taken only when all of these hold:
+
+- the header names the algorithm `ML-DSA-87` (pinned: no other algorithm is ever tried) and the type `kd-customer-map+jws`;
+- its `kid` is the SHA-256 thumbprint (RFC 7638, over `alg`, `kty` and `pub`) of a listed key, and the signature verifies over the header and the map's exact text. List two keys while a key is rotated: the current one and the one before;
+- its `cell` is this set's id, `CUSTOMER_MAP_CELL_ID`, so a map signed for another set is refused;
+- its `serial` is higher than the highest taken, or the same serial with the same text (a map signed again). The highest is the server's own and, with `set-storage`, also the one the host application keeps for the set in `kd-customer-map-seen/<cell id>.json`. The server reads that record (it never writes it) before it takes a changed map, so a restart cannot put back a map older than the record; a record it cannot read, or that is not the host application's, refuses the map;
+- when `CUSTOMER_MAP_MAX_AGE_DAYS` sets a bound (off by default), its signature's issue time (`iat`) is within it;
+- the map passes its own check, above.
+
+**What the serial record protects, and what it does not.** The record is unsigned and sits in the server's own account, so whoever can write that account (see above) can delete it, or raise it. With no record, a server process that has not yet taken a map (after a restart, or a new replica) takes any older map validly signed for this set; the server logs a warning when it takes its first map with no record (`Customer map taken with no record of the highest serial the set has taken`). A record with a serial higher than any real map makes every new map refused (`serial_fell`) until it is corrected: the server fails closed. To bound how old a replayed map can be, set `CUSTOMER_MAP_MAX_AGE_DAYS`, and have the host application sign the map again within that time.
+
+A signature is required of every map read from the set's storage (`CUSTOMER_MAP_PUBLIC_KEYS` and `CUSTOMER_MAP_CELL_ID` are then required settings), and of a map file once `CUSTOMER_MAP_PUBLIC_KEYS` is set. A signature that is there is always checked. Without public keys a map file is trusted as the deployment that mounts it is, as in v1.6.0: its signature file is not read, and a map whose serial goes down is applied with a warning. For local development only, `CUSTOMER_MAP_ALLOW_UNSIGNED=true` lets the set-storage source take an unsigned map; the server refuses to start with it when `NODE_ENV=production`, which the Docker image sets.
+
+**Fail closed.** A map that is refused, or cannot be read, changes nothing: the map in force stays in force (with none in force, no customer is served). The refusal is logged once for each refused text, with its reason code (`unreadable`, `unsigned`, `no_keys`, `malformed_signature`, `unknown_key`, `bad_signature`, `wrong_cell`, `too_old`, `bad_entry`, `set_account`, `serial_fell` or `serial_reused`), the rule or field that failed (for `unknown_key`, the untrusted key's public thumbprint; for a read that failed, the fixed container and blob names) and the serial in force: never a customer's id, a vault, an account, an address or the map's text. Integrity failures are logged as errors, with one allowance: the host application writes the map and then its signature, so a read between the two finds no signature (`unsigned`) or the old one (`bad_signature`). Either is read again at once; if it is still refused it is logged as a warning, and as an error when the next check is refused the same way too, whatever the pair (so a writer who changes the pair before every read cannot keep it a warning). A map taken is logged with its serial, its source and the key that signed it.
+
+**On change**, a customer added is read from its vault and served from its first request; a customer removed, frozen or whose entry changes has its key refused and its account key dropped in the same step as the map is taken. A customer removed, or whose vault changes, also has its vault client dropped; a frozen customer's key is still read, only to compare it with the others (below).
+
+Why ML-DSA-87: see [Post-quantum review](#post-quantum-review).
 
 ### Each customer's secrets
 
@@ -664,12 +708,27 @@ Grant the server's identity read (`get`) on exactly these two secrets in each cu
 The secrets are kept for `CUSTOMER_SECRET_CACHE_SECONDS`, read again on the tick that still leaves one reload interval and two vault timeouts before they expire (so a read always lands in time), and never used past it; only a SHA-256 digest of each customer's key is held in memory. At most `CUSTOMER_VAULT_CONCURRENCY` vaults are read at once across the server; customers whose secrets are held are read first (soonest to expire first) and customers whose reads fail last, so an unreachable vault never holds back another customer's refresh. So:
 
 - a key rotated in a vault is taken within `CUSTOMER_SECRET_CACHE_SECONDS` (the old key stops working then too);
-- to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS`);
+- to stop serving a customer at once, freeze or remove it in the map (within `CUSTOMER_MAP_RELOAD_SECONDS` for a map file, `CUSTOMER_MAP_REREAD_SECONDS` for a map in the set's storage);
 - a read that fails refuses that customer once what was read before expires, and is retried on every tick. It never falls back to any other account.
 
 **Refusals**, each logged once with the customer's id and a reason code: `secret_missing`, `forbidden`, `throttled`, `timeout`, `empty_secret`, `vault_error`, `weak_key` (shorter than `CUSTOMER_API_KEY_MIN_LENGTH`), `invalid_account_key` (not base64), and `duplicate_key`. No two keys may be equal: a key held by two customers (frozen ones included) opens neither, and stays refused for as long as the server runs even if one holder is later frozen or removed, so every holder must be given a new key. A customer whose key equals `MCP_API_KEY` is refused; give it a new key and rotate `MCP_API_KEY`, which keeps opening the server's own account.
 
-Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map file's location or its content. Requests to Key Vault are not traced at all (a vault's host name may name its customer); their outcome is in the log.
+Logs and telemetry carry a customer's id and these reason codes at most: never a key, an account key, a vault address, the map's location or its content. Requests to Key Vault are not traced at all (a vault's host name may name its customer); their outcome is in the log.
+
+### Renamed settings (v1.7.0)
+
+The customer map settings that began with `KD_` (the host application's prefix) have new names without it. The old names still work, so existing deployment templates need no change: each setting is read under its new name first, and under its old name only when the new one is unset or empty. A setting read under its old name is logged once at start-up as a warning naming both names (never the value); one set under both names uses the new name's value, and the warning says the old one is ignored.
+
+| New name | Old name (deprecated) |
+|---|---|
+| `CUSTOMER_MAP_FILE` | `KD_CUSTOMER_MAP_FILE` |
+| `CUSTOMER_MAP_SOURCE` | `KD_CUSTOMER_MAP_SOURCE` |
+| `CUSTOMER_STORAGE_PREFIX` | `KD_CUSTOMER_STORAGE_PREFIX` |
+| `CUSTOMER_MAP_MAX_CUSTOMERS` | `KD_CUSTOMER_MAP_MAX_CUSTOMERS` |
+| `CUSTOMER_MAP_REREAD_SECONDS` | `KD_CUSTOMER_MAP_REREAD_SECONDS` |
+| `CUSTOMER_MAP_PUBLIC_KEYS` | `KD_CUSTOMER_MAP_PUBLIC_KEYS` |
+| `CUSTOMER_MAP_CELL_ID` | `KD_CELL_ID` |
+| `CUSTOMER_MAP_MAX_AGE_DAYS` | `KD_CUSTOMER_MAP_MAX_AGE_DAYS` |
 
 ---
 
@@ -1391,15 +1450,22 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 
 ### Several customers (customer map)
 
-Read only when `KD_CUSTOMER_MAP_FILE` is set (see [Serving several customers](#serving-several-customers-customer-map)). A value that breaks its rule stops the server at start-up, naming the setting and never the value.
+Read only when a map is named: `CUSTOMER_MAP_FILE`, or `CUSTOMER_MAP_SOURCE=set-storage` (see [Serving several customers](#serving-several-customers-customer-map)). A value that breaks its rule stops the server at start-up, naming the setting and never the value. Each setting renamed in v1.7.0 is still read under its old `KD_` name (see [Renamed settings](#renamed-settings-v170)).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KD_CUSTOMER_MAP_FILE` | *(unset: off)* | The customer map file. Set it to serve each customer in the map from its own account. |
-| `KD_CUSTOMER_STORAGE_PREFIX` | `kdc` | Prefix of each customer's storage account name (1 to 8 lower-case letters and digits). |
-| `KD_CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. |
-| `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map file read (1 MiB). |
-| `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often the map is checked for a change and due secrets are read again. |
+| `CUSTOMER_MAP_SOURCE` | `file` | Where the map is read from: `file` (`CUSTOMER_MAP_FILE`) or `set-storage` (`kd-customer-map/map.json` in the server's own storage account, signed). Old name `KD_CUSTOMER_MAP_SOURCE`. |
+| `CUSTOMER_MAP_FILE` | *(unset: off)* | The customer map file, for the file source. Set it to serve each customer in the map from its own account. Old name `KD_CUSTOMER_MAP_FILE`. |
+| `CUSTOMER_MAP_PUBLIC_KEYS` | *(unset)* | The keys a map's signature is checked with: a JWKS of ML-DSA-87 public keys, as the host application publishes it. Required with `set-storage`; with a map file, set it to require the file's signature (`<file>.jws`). Old name `KD_CUSTOMER_MAP_PUBLIC_KEYS`. |
+| `CUSTOMER_MAP_CELL_ID` | *(unset)* | This set's id (`c_` and 2 to 60 lower-case letters, digits and underscores): a signed map must be signed for it, and it names the set's record of the highest serial taken. Required with `set-storage` or `CUSTOMER_MAP_PUBLIC_KEYS`. Old name `KD_CELL_ID`. |
+| `CUSTOMER_MAP_REREAD_SECONDS` | `60` | How often the map is read again from the set's storage. Old name `KD_CUSTOMER_MAP_REREAD_SECONDS`. |
+| `CUSTOMER_MAP_READ_TIMEOUT_MS` | `10000` | The longest one read from the set's storage (the map, its signature or the serial record) may take. |
+| `CUSTOMER_MAP_MAX_AGE_DAYS` | `0` (off) | The oldest a map's signature may be, in days (0 to 3650); an older signed map is refused (`too_old`). Off by default, so a server restarted while the host application is away still starts on the map it holds. Old name `KD_CUSTOMER_MAP_MAX_AGE_DAYS`. |
+| `CUSTOMER_MAP_ALLOW_UNSIGNED` | `false` | `true` lets the set-storage source take an unsigned map, for local development. Refused at start-up when `NODE_ENV=production`. |
+| `CUSTOMER_STORAGE_PREFIX` | `kdc` | Prefix of each customer's storage account name (1 to 8 lower-case letters and digits). Old name `KD_CUSTOMER_STORAGE_PREFIX`. |
+| `CUSTOMER_MAP_MAX_CUSTOMERS` | `50` | The most customers one map may name; a larger map is refused. Old name `KD_CUSTOMER_MAP_MAX_CUSTOMERS`. |
+| `CUSTOMER_MAP_MAX_BYTES` | `1048576` | The largest map, signature or serial record read (1 MiB). At least `1024`; at least `8192` when maps are signed, so an ML-DSA-87 signature (about 6.4 KB) can be read. |
+| `CUSTOMER_MAP_RELOAD_SECONDS` | `30` | How often a map file is checked for a change, and due secrets are read again (with either source). |
 | `CUSTOMER_SECRET_CACHE_SECONDS` | `300` | How long secrets read from a customer's vault are used. Must be longer than `CUSTOMER_MAP_RELOAD_SECONDS` plus twice `CUSTOMER_VAULT_TIMEOUT_MS`. |
 | `CUSTOMER_VAULT_TIMEOUT_MS` | `10000` | The longest one Key Vault read may take. |
 | `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once, across the whole server. |
@@ -1425,6 +1491,7 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **API key authentication** -- accepts `X-API-Key` header or `Authorization: Bearer` token; validated with `crypto.timingSafeEqual` for constant-time comparison to prevent timing attacks
 - **No query-param auth** -- API keys are only accepted via headers (not URLs that leak to logs)
 - **One key, one account** -- authentication chooses the request's storage account from the presented key and passes it to every tool, resource, signed link and upload; with a customer map, a customer's own key opens that customer's account alone and a key that opens no account gets 401. Customers' secrets are read from their own vaults with the server's managed identity, cached with an expiry, and only a digest of each customer's key is held
+- **Signed customer map** -- a map read from the server's own storage is taken only with an ML-DSA-87 signature (FIPS 204, post-quantum) by a trusted key, for this set, with a serial that does not fall below the highest taken (and, optionally, signed within `CUSTOMER_MAP_MAX_AGE_DAYS`); a map that fails any check changes nothing, and no customer's account may be the server's own
 - **Disabled tools** -- the `DISABLED_TOOLS` env var restricts tool access at runtime; disabled tools are omitted from `tools/list` and return structured `"forbidden"` errors (with `data.reason: "disabled_tool"`) when invoked via `tools/call`
 - **SSRF protection** -- `blob-upload-from-url` validates URLs before fetching: blocks loopback, link-local (Azure IMDS 169.254.169.254), private RFC 1918 ranges, non-HTTP schemes, and open redirects (`redirect: "error"`)
 - **Streaming uploads** -- `POST /upload` streams directly to Azure Blob Storage via busboy + `uploadStream` (no temp files, no full-file buffering). Capped at `MAX_UPLOAD_BYTES` (default 5 GiB); oversized files return 413 with `code: "too_large"`. Rate-limited by the same per-identity limiter as `/mcp`
@@ -1440,7 +1507,7 @@ The deployment includes three mechanisms to ensure reliable connections:
 
 ### Post-quantum review
 
-Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSSL 3.5.9. Every fact below comes from the vendor's own documentation, read on Dec 27, 2026 (see [Sources](#post-quantum-review-sources)), or from a measurement made that day and labelled as one. Review it again when Microsoft publishes the roadmap update it promises for late January 2027 [S12], and when the server moves to a new Node.js major.
+Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSSL 3.5.9; the customer map's signature, new in v1.7.0, was added on Dec 28, 2026 (its row below, and [the note after the table](#the-customer-maps-signature-ml-dsa-87)). Every fact below comes from the vendor's own documentation, read on Dec 27, 2026 (see [Sources](#post-quantum-review-sources)), or from a measurement made that day and labelled as one. Review it again when Microsoft publishes the roadmap update it promises for late January 2027 [S12], and when the server moves to a new Node.js major.
 
 **What a quantum computer would change.** A large enough quantum computer running Shor's algorithm would break the asymmetric cryptography behind RSA and elliptic curves, which TLS uses for key exchange and for certificates and signatures [S1]. Grover's algorithm only speeds up brute-force search, with "quadratically fewer steps" than a classical search [S17]: searching 2^256 possibilities still takes about 2^128 steps, and NIST expects AES-256 to "still be safe for a very long time" [S17]. So 256-bit symmetric keys, HMAC-SHA256 keyed with them and SHA-256 digests of them stay sound. Microsoft describes two threats [S1]: traffic recorded now and decrypted once key exchange can be broken ("harvest now, decrypt later"), which hybrid key exchange (a classical group and ML-KEM together, such as `X25519MLKEM768`) prevents; and signatures forged in real time, which needs post-quantum certificates and signing keys.
 
@@ -1456,7 +1523,7 @@ Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSS
 | Key Vault | Secrets encrypted at rest under a key hierarchy protected by FIPS-validated modules [S13]. Key Vault offers RSA, EC and AES keys, no post-quantum key type; Microsoft calls 256-bit AES keys quantum-resistant [S14]. | At rest: Microsoft's. In transit: the row above. | Microsoft | Nothing in the server. |
 | API keys (`MCP_API_KEY`, customers' keys) | `MCP_API_KEY` is compared with the presented key as SHA-256 digests, in constant time. A customer's key is matched by its SHA-256 digest; only that digest is held, in memory. No key is stored or logged. | Guessing a key happens online, against the rate limits, where Grover does not help. Anyone holding a digest could search offline; a key with 256 bits of entropy keeps that out of reach. | The operator (key strength) | Generate keys of 32 random bytes (256 bits), as the deployment examples now do. The earlier examples made 24-byte keys, and the PowerShell one used `Get-Random`, which "doesn't ensure cryptographically secure randomness" [S15]. `CUSTOMER_API_KEY_MIN_LENGTH` checks length, not randomness: issue customers' keys from a cryptographic random source, 32 bytes each. |
 | Telemetry pseudonyms (`OTEL_SCRUB_HMAC_KEY`) | HMAC-SHA256, shortened to 16 hex characters, keyed with the operator's key. | Sound if the key is strong. | The operator | Use a key of 32 random bytes. |
-| Customer map change check | SHA-256 digest of the file, used only to notice a change. | No effect. | The server | Nothing. When the map is signed (planned for a later release), sign it with ML-DSA, which `node:crypto` supports from Node.js 24.6.0 [S16], or with ML-DSA alongside a classical signature; never RSA or ECDSA alone. |
+| Customer map signature (v1.7.0) | ML-DSA-87 [S18], checked with `node:crypto`'s own ML-DSA (Node.js 24.6.0 or later [S16]), over the map's exact bytes; the algorithm is pinned, keys are named by their SHA-256 thumbprint, and the map's text is told apart by its SHA-512 digest. The host application signs; the server only checks. | None known: ML-DSA "is believed to be secure, even against adversaries in possession of a large-scale quantum computer" [S18]. No classical signature is accepted beside it, so there is no RSA or elliptic-curve fallback to forge. | The host application (its signing key); the server (the check) | Keep the signing key out of reach of anyone who may write the map's container, and list only the current key and the one before it in `CUSTOMER_MAP_PUBLIC_KEYS`. |
 | Anything the server signs | Nothing: the server signs nothing with RSA or ECDSA and issues no certificates or tokens. | Nothing to migrate. | The server | Keep it so. |
 
 **Findings**
@@ -1465,8 +1532,11 @@ Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSS
 - A test now fails if a change to the TLS options the server starts with (`createTlsOptions`) stops it agreeing `X25519MLKEM768` with a default client, or stops it serving a client that offers only a classical group.
 - The deployment examples now generate 256-bit keys from a cryptographic random source.
 - Microsoft's side is not hybrid yet: Microsoft documents hybrid key exchange for Azure Front Door, App Service and Functions, and Windows [S1], not for Storage, Key Vault, Entra ID or Container Apps ingress; the handshakes measured above were classical. Authentication by RSA and elliptic-curve certificates, and Entra ID's RS256 tokens, stay classical until Microsoft and certificate authorities move.
+- v1.7.0: the customer map, once it can change at run time in the server's own storage account, is checked with a post-quantum signature, as the review recommended.
 
-<a id="post-quantum-review-sources"></a>**Sources** (each read on Dec 27, 2026; "updated" is the date the page shows)
+<a id="the-customer-maps-signature-ml-dsa-87"></a>**The customer map's signature (ML-DSA-87).** ML-DSA is the module-lattice-based digital signature standard NIST published as FIPS 204 on Aug 13, 2024 [S18]; ML-DSA-87 is the largest of the three parameter sets it defines (ML-DSA-44, ML-DSA-65 and ML-DSA-87). The map's signature uses it alone, with no classical signature beside it: the host application both signs and the server checks, so no other party needs a classical algorithm. On Node.js 26.12.1 (OpenSSL 3.5.9), measured on Dec 28, 2026, a public key is 2,592 bytes and a signature 4,627 bytes, and the server refuses any other length before it checks. The check needs no package beyond Node.js itself: `node:crypto` reads the raw public key and verifies the signature. A large quantum computer would not let anyone forge a map; what protects the map is the host application's signing key, kept apart from whoever may write the container the map is read from.
+
+<a id="post-quantum-review-sources"></a>**Sources** (each read on Dec 27, 2026 unless it says otherwise; "updated" is the date the page shows)
 
 - [S1] Microsoft Learn, [Implement TLS 1.3 with hybrid post-quantum key exchange](https://learn.microsoft.com/en-us/security/saf/foundations/tls-1-3), updated Dec 18, 2026
 - [S2] Node.js v26 documentation, [TLS](https://nodejs.org/docs/latest-v26.x/api/tls.html): `ecdhCurve`, `tls.DEFAULT_ECDH_CURVE` (`'auto'`), `tls.DEFAULT_MIN_VERSION`
@@ -1485,6 +1555,7 @@ Reviewed on Dec 27, 2026, for v1.6.0, on Node.js 26.12.1 with its bundled OpenSS
 - [S15] Microsoft Learn, [Get-Random](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-random), updated Jun 16, 2026
 - [S16] Node.js v26 documentation, [Crypto](https://nodejs.org/docs/latest-v26.x/api/crypto.html): "Add support for ML-DSA keys" in v24.6.0, "Add support for ML-KEM keys" in v24.7.0
 - [S17] NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs)
+- [S18] NIST, [FIPS 204, Module-Lattice-Based Digital Signature Standard](https://csrc.nist.gov/pubs/fips/204/final), published Aug 13, 2024 (read on Dec 28, 2026)
 
 ---
 
@@ -1632,8 +1703,11 @@ The script downloads the Veracode pipeline scanner JAR on first run (cached in `
 ```
 tests/
 ├── setup.ts                       # Test env bootstrap (dummy credentials)
+├── fixtures/
+│   └── signed-customer-map.json   # A map signed by the host application's own code (synthetic)
 ├── helpers/
-│   ├── customer-fixtures.ts       # Synthetic customers, maps and an in-memory vault
+│   ├── customer-fixtures.ts       # Synthetic customers, maps, an in-memory vault and blob store
+│   ├── map-signing.ts             # Signs test maps as the host application does (ML-DSA-87)
 │   ├── mcp-test-harness.ts        # createTestApp(), mcpPost(), SSE parsers
 │   ├── server-process.ts          # Child-process server launcher for security tests
 │   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
@@ -1645,7 +1719,7 @@ tests/
 ├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
 ├── tls-server.test.ts             # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
-├── accounts/                      # Customer map: names, settings, map, vault reads, registry
+├── accounts/                      # Customer map: names, settings, signature, sources, reading again, vault reads, registry
 │   └── account-isolation.test.ts  # Each key reaches its own account alone (all tools, resources, SAS, upload)
 ├── middleware/
 │   ├── api-key.test.ts            # Auth middleware (503/401/403/pass-through)
@@ -1680,6 +1754,7 @@ tests/
 │   └── tls.test.ts                  # TLS option creation and validation tests
 └── integration/                   # Real CRUD against Azurite (gated by TEST_INTEGRATION)
     ├── blob-integration.test.ts               # Blob CRUD + head + set-tier + versioned reads
+    ├── customer-map-blob-integration.test.ts  # The map from set storage: real SDK reads, signed map, kept serial
     ├── queue-integration.test.ts              # Queue CRUD + update-message + renew-lease
     ├── routes-integration.test.ts             # The /mcp and /upload routes as mounted (no map)
     ├── table-integration.test.ts              # Table CRUD smoke test

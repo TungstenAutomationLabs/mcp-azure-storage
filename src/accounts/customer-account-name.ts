@@ -3,7 +3,7 @@
  *
  * The host application that writes the customer map names each customer's
  * storage account by one rule, and the server derives the name by the same
- * rule so the two cannot differ: the prefix (`KD_CUSTOMER_STORAGE_PREFIX`),
+ * rule so the two cannot differ: the prefix (`CUSTOMER_STORAGE_PREFIX`),
  * then the customer id's last `24 - prefix length` characters after its `t_`.
  * The result is within Azure's rule for an account name (3 to 24 lower-case
  * letters and digits). The id, never a customer's name, is in the account
