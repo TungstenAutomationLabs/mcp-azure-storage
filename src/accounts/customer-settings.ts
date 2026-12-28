@@ -52,6 +52,8 @@ export interface CustomerSettings {
   readonly publicKeys: CustomerMapKeys | null;
   /** This set's id (`CUSTOMER_MAP_CELL_ID`): a signed map must name it. */
   readonly cellId: string | null;
+  /** The oldest a map's signature may be, in days (`CUSTOMER_MAP_MAX_AGE_DAYS`); 0 for no bound. */
+  readonly maxAgeDays: number;
   /** Whether the set-storage source may take an unsigned map (`CUSTOMER_MAP_ALLOW_UNSIGNED`; never in production). */
   readonly allowUnsigned: boolean;
   /** How long secrets read from a customer's vault are used before they are read again, in ms. */
@@ -79,12 +81,21 @@ export const CUSTOMER_SETTING_DEFAULTS = Object.freeze({
   reloadSeconds: 30,
   rereadSeconds: 60,
   mapReadTimeoutMs: 10_000,
+  maxAgeDays: 0,
   secretCacheSeconds: 300,
   vaultTimeoutMs: 10_000,
   vaultConcurrency: 4,
   accountItemName: "storage-account-key",
   apiKeyMinLength: 32,
 });
+
+/**
+ * The least `CUSTOMER_MAP_MAX_BYTES` may be when a map can be signed: the
+ * signature is read under the same bound, and an ML-DSA-87 detached JWS is
+ * about 6.4 KB (a 4,627-byte signature as 6,170 base64url characters, and its
+ * header). A protocol size, not a limit an operator tunes.
+ */
+export const SIGNED_MAP_MIN_BYTES = 8192;
 
 /** A setting that breaks its rule: names the setting and the rule, never the value. */
 export class CustomerSettingError extends Error {
@@ -214,6 +225,18 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     );
   }
 
+  const maxAgeRead = names.read("CUSTOMER_MAP_MAX_AGE_DAYS");
+  const maxAgeDays = intSetting(maxAgeRead.value, maxAgeRead.name, CUSTOMER_SETTING_DEFAULTS.maxAgeDays, 0, 3650);
+  const mapMaxBytes = intSetting(
+    env.CUSTOMER_MAP_MAX_BYTES, "CUSTOMER_MAP_MAX_BYTES", CUSTOMER_SETTING_DEFAULTS.mapMaxBytes, 1024, 104_857_600,
+  );
+  if ((source === "set-storage" || publicKeys !== null) && mapMaxBytes < SIGNED_MAP_MIN_BYTES) {
+    throw new CustomerSettingError(
+      "CUSTOMER_MAP_MAX_BYTES",
+      `at least ${SIGNED_MAP_MIN_BYTES} when maps are signed, so the map's ML-DSA-87 signature can be read`,
+    );
+  }
+
   const clientId = (env.AZURE_CLIENT_ID ?? "").trim();
 
   return Object.freeze({
@@ -223,9 +246,7 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     maxCustomers: intSetting(
       maxCustomersRead.value, maxCustomersRead.name, CUSTOMER_SETTING_DEFAULTS.maxCustomers, 1, 10_000,
     ),
-    mapMaxBytes: intSetting(
-      env.CUSTOMER_MAP_MAX_BYTES, "CUSTOMER_MAP_MAX_BYTES", CUSTOMER_SETTING_DEFAULTS.mapMaxBytes, 1024, 104_857_600,
-    ),
+    mapMaxBytes,
     reloadIntervalMs: reloadSeconds * 1000,
     rereadIntervalMs: rereadSeconds * 1000,
     mapReadTimeoutMs: intSetting(
@@ -234,6 +255,7 @@ export function getCustomerSettings(env: NodeJS.ProcessEnv = process.env): Custo
     ),
     publicKeys,
     cellId,
+    maxAgeDays,
     allowUnsigned,
     secretCacheMs: secretCacheSeconds * 1000,
     vaultTimeoutMs,

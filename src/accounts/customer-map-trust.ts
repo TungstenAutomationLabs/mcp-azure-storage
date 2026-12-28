@@ -11,10 +11,15 @@
  *   `CUSTOMER_MAP_PUBLIC_KEYS`, over the map's exact text
  *   (accounts/customer-map-signature). A map read from the set's storage
  *   always needs one, unless `CUSTOMER_MAP_ALLOW_UNSIGNED` says otherwise
- *   (never in production); a map file needs one once public keys are set.
- *   A signature that is there is always checked.
+ *   (never in production); a map file needs one once public keys are set
+ *   (`CUSTOMER_MAP_ALLOW_UNSIGNED` does not change that). A signature that is
+ *   there is always checked.
  * - **For this set**: the signature's `cell` is `CUSTOMER_MAP_CELL_ID`, so a
  *   map signed for another set is refused.
+ * - **Not too old**, when `CUSTOMER_MAP_MAX_AGE_DAYS` sets a bound: its
+ *   signature's issue time is within it. Off by default, so a server
+ *   restarted while the host application is away still starts on the map it
+ *   holds.
  * - **Whole and well formed** (accounts/customer-map): one wrong entry
  *   refuses it.
  * - **No customer's account is the server's own** (`AZURE_STORAGE_ACCOUNT_NAME`),
@@ -49,6 +54,7 @@ export type CustomerMapRefusal =
   | "unknown_key"
   | "bad_signature"
   | "wrong_cell"
+  | "too_old"
   | "bad_entry"
   | "set_account"
   | "serial_fell"
@@ -76,6 +82,10 @@ export interface TrustRules {
   readonly signatureRequired: boolean;
   /** This set's id: a signed map must name it. */
   readonly cellId: string | null;
+  /** The oldest a signature may be, in days; 0 for no bound. */
+  readonly maxAgeDays: number;
+  /** The clock, in ms since the epoch. */
+  readonly now: () => number;
   readonly maxCustomers: number;
   readonly storagePrefix: string;
   /** The server's own storage account name: no customer's account may be it. */
@@ -103,19 +113,32 @@ export function customerMapDigest(text: string): string {
   return createHash("sha512").update(text, "utf8").digest("hex");
 }
 
+/** Whether every map taken must be signed: from the set's storage unless unsigned maps are allowed; from a file once keys are set. */
+export function signatureRequiredBy(settings: CustomerSettings): boolean {
+  return settings.source === "set-storage" ? !settings.allowUnsigned : settings.publicKeys !== null;
+}
+
 /** The rules the settings describe, for a server whose own account is `serverAccount`. */
-export function trustRulesFor(settings: CustomerSettings, serverAccount: string): TrustRules {
+export function trustRulesFor(
+  settings: CustomerSettings,
+  serverAccount: string,
+  now: () => number = Date.now,
+): TrustRules {
   return Object.freeze({
     keys: settings.publicKeys,
-    signatureRequired: !settings.allowUnsigned && (settings.source === "set-storage" || settings.publicKeys !== null),
+    signatureRequired: signatureRequiredBy(settings),
     cellId: settings.cellId,
+    maxAgeDays: settings.maxAgeDays,
+    now,
     maxCustomers: settings.maxCustomers,
     storagePrefix: settings.storagePrefix,
     serverAccount: serverAccount.toLowerCase(),
   });
 }
 
-/** The signature's checks: the key, the text and the set. Null for an unsigned map that may be taken. */
+const SECONDS_A_DAY = 86_400;
+
+/** The signature's checks: the key, the text, the set and the age. Null for an unsigned map that may be taken. */
 function checkSignature(read: MapRead, rules: TrustRules): string | null {
   if (read.signature === null || read.signature.trim() === "") {
     if (!rules.signatureRequired) return null;
@@ -133,6 +156,12 @@ function checkSignature(read: MapRead, rules: TrustRules): string | null {
   }
   if (!rules.cellId || checked.cell !== rules.cellId) {
     throw new CustomerMapRefused("wrong_cell", "it is signed for another set than this one (CUSTOMER_MAP_CELL_ID)");
+  }
+  if (rules.maxAgeDays > 0 && rules.now() / 1000 - checked.issuedAt > rules.maxAgeDays * SECONDS_A_DAY) {
+    throw new CustomerMapRefused(
+      "too_old",
+      `it was signed more than CUSTOMER_MAP_MAX_AGE_DAYS (${rules.maxAgeDays}) days ago`,
+    );
   }
   return checked.kid;
 }

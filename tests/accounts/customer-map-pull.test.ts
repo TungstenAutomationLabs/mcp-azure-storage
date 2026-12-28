@@ -151,15 +151,40 @@ describe("refused maps: the map in force stays in force", () => {
     return s;
   }
 
-  it("refuses a forged map (text changed after signing)", async () => {
+  it("refuses a forged map (text changed after signing): a warning first, an error once it is still there", async () => {
     const s = await withMapInForce();
     const good = mapText([mapEntry(A), mapEntry(B)], 6);
     s.publish(good.replace(A.vault, "https://kv-attacker.vault.azure.net"), signMap(good, signer));
     expect(await s.reread()).toBe("refused");
     expect(s.registry.match(A.apiKey)?.config.accountName).toBe(A.account);
     expect(s.registry.match(B.apiKey)).toBeNull();
+    expect(logged("warn", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "bad_signature", serial: 5 });
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
+    expect(await s.reread()).toBe("refused");
     expect(logged("error", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "bad_signature", serial: 5 });
+    expect(await s.reread()).toBe("refused");
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(1);
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(1);
     expectNoCustomerInLog();
+  });
+
+  it("reads the map and its signature once more at once when they do not verify, taking a pair written meanwhile", async () => {
+    const s = await withMapInForce();
+    const next = mapText([mapEntry(A), mapEntry(B)], 6);
+    const stale = signMap(mapText([mapEntry(A)], 5), signer);
+    s.publish(next, stale);
+    // The signature arrives between the first read and the second.
+    const read = s.blobs.read.bind(s.blobs);
+    let reads = 0;
+    s.blobs.read = async (container: string, blob: string) => {
+      const text = await read(container, blob);
+      if (blob === SIG && ++reads === 1) s.blobs.contents[container][SIG] = signMap(next, signer);
+      return text;
+    };
+    expect(await s.reread()).toBe("applied");
+    expect(s.registry.match(B.apiKey)).not.toBeNull();
+    expect(logged("warn", "Customer map not reloaded")).toHaveLength(0);
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
   });
 
   it("refuses a map signed with an unknown key", async () => {
@@ -234,7 +259,7 @@ describe("refused maps: the map in force stays in force", () => {
     expect(logged("error", "Customer map not reloaded")).toHaveLength(2);
   });
 
-  it("checks a map that was refused for a signature mismatch again once its signature arrives", async () => {
+  it("checks a map that was refused for a signature mismatch again once its signature arrives, with no error logged", async () => {
     const s = await withMapInForce();
     const next = mapText([mapEntry(A), mapEntry(B)], 6);
     // The map is written before its signature is: read in between, the pair does not verify.
@@ -243,6 +268,7 @@ describe("refused maps: the map in force stays in force", () => {
     s.publish(next);
     expect(await s.reread()).toBe("applied");
     expect(s.registry.match(B.apiKey)).not.toBeNull();
+    expect(logged("error", "Customer map not reloaded")).toHaveLength(0);
   });
 });
 
@@ -288,6 +314,37 @@ describe("the set's own record of the highest serial taken", () => {
       expect(await s.reread()).toBe("refused");
       expect(logged("warn", "Customer map not taken")[0][2]).toMatchObject({ reason: "unreadable" });
     }
+  });
+
+  it("lets this process's own highest win a tie: a record naming another text of that serial lets nothing in", async () => {
+    const s = setup();
+    const own = mapText([mapEntry(A)], 8);
+    s.publish(own);
+    await s.reread();
+    const other = mapText([mapEntry(A), mapEntry(B)], 8);
+    s.blobs.contents[seenContainer][`${TEST_CELL}.json`] = keep(8, other);
+    s.publish(other);
+    expect(await s.reread()).toBe("refused");
+    expect(s.registry.match(B.apiKey)).toBeNull();
+    expect(logged("error", "Customer map not reloaded")[0][2]).toMatchObject({ reason: "serial_reused" });
+  });
+
+  it("warns when the first map is taken with no record kept, and not when there is one", async () => {
+    const without = setup();
+    without.publish(mapText([mapEntry(A)], 1));
+    await without.reread();
+    const lines = logged("warn", "Customer map taken with no record");
+    expect(lines).toHaveLength(1);
+    expect(lines[0][2]).toMatchObject({ serial: 1, source: "set-storage" });
+    without.publish(mapText([mapEntry(A), mapEntry(B)], 2));
+    await without.reread();
+    expect(logged("warn", "Customer map taken with no record")).toHaveLength(1);
+
+    logCalls.length = 0;
+    const withRecord = setup({ keep: keep(1, mapText([mapEntry(A)], 1)) });
+    withRecord.publish(mapText([mapEntry(A)], 2));
+    await withRecord.reread();
+    expect(logged("warn", "Customer map taken with no record")).toHaveLength(0);
   });
 
   it("is only read, never written", async () => {

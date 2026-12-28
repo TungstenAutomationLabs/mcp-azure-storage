@@ -9,9 +9,11 @@
  *   the highest taken, or the same serial with the same text. The highest is
  *   this process's own, and with the set-storage source also the one the
  *   host application keeps for the set (read again before a changed map is
- *   taken), so a restart cannot put an older map back. The same serial with
- *   other text is refused, so a map cannot be swapped for another of its
- *   number.
+ *   taken), so a restart cannot put back a map older than that record (on a
+ *   tie this process's own wins). The record is unsigned, in the server's own
+ *   account: taking a first map with no record is logged as a warning. The
+ *   same serial with other text is refused, so a map cannot be swapped for
+ *   another of its number.
  * - **Applied at once**: a customer added is read from its vault and served
  *   from its first request; one removed, frozen or changed has its key
  *   refused in the same step (accounts/customer-registry).
@@ -81,18 +83,33 @@ export interface CustomerMapPullDeps {
 
 /** Refusals that mean the map's trust failed (logged as errors); the rest are warnings. */
 const TRUST_FAILURES: ReadonlySet<CustomerMapRefusal> = new Set<CustomerMapRefusal>([
-  "unsigned", "no_keys", "malformed_signature", "unknown_key", "bad_signature", "wrong_cell", "set_account",
-  "serial_fell", "serial_reused",
+  "unsigned", "no_keys", "malformed_signature", "unknown_key", "bad_signature", "wrong_cell", "too_old",
+  "set_account", "serial_fell", "serial_reused",
 ]);
 
 const DONE: Promise<void> = Promise.resolve();
 
-/** The higher of two kept maps, or null. */
-function higherOf(a: SeenMap | null, b: SeenMap | null): SeenMap | null {
-  if (!a) return b;
-  if (!b) return a;
-  return a.serial >= b.serial ? a : b;
+/**
+ * The highest of the set's kept record and this process's own highest, or
+ * null. On a tie the process's own wins: what it took is what it holds the
+ * next map to, so a record naming another text of that serial cannot let one in.
+ */
+function higherOf(kept: SeenMap | null, own: SeenMap | null): SeenMap | null {
+  if (!kept) return own;
+  if (!own) return kept;
+  return kept.serial > own.serial ? kept : own;
 }
+
+/** A refusal, whatever was thrown. */
+function refusalOf(err: unknown): CustomerMapRefused {
+  return err instanceof CustomerMapRefused ? err : new CustomerMapRefused("unreadable", "the map could not be read");
+}
+
+/** What one read and check found. */
+type Attempt =
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "taken"; readonly taken: TakenMap; readonly kept: SeenMap | null }
+  | { readonly kind: "refused"; readonly refusal: CustomerMapRefused; readonly read: MapRead | null };
 
 export class CustomerMapPull {
   private inForce: TakenMap | null = null;
@@ -100,6 +117,8 @@ export class CustomerMapPull {
   private highest: SeenMap | null = null;
   /** The last refusal logged (its code, problem and the read's digest), so a refused text is logged once. */
   private lastRefused: string | null = null;
+  /** Whether the last refusal logged has been logged as an error (a bad signature is a warning at first). */
+  private escalated = false;
   private running: Promise<PullResult> | null = null;
 
   constructor(private readonly deps: CustomerMapPullDeps) {}
@@ -117,8 +136,8 @@ export class CustomerMapPull {
   async first(): Promise<PullResult> {
     const read = await this.deps.source.read();
     const taken = takeCustomerMap(read, this.deps.rules);
-    await this.checkSerial(taken);
-    return this.take(taken);
+    const kept = await this.checkSerial(taken);
+    return this.take(taken, kept);
   }
 
   /** One read now. One at a time: a call while one runs gets that one's result. */
@@ -130,31 +149,45 @@ export class CustomerMapPull {
   }
 
   private async checkNow(): Promise<PullResult> {
+    let attempt = await this.attempt();
+    // The host application writes the map and its signature one after the
+    // other: a read between the two does not verify. Both are read once more
+    // at once before the pair is refused.
+    if (attempt.kind === "refused" && attempt.refusal.code === "bad_signature") attempt = await this.attempt();
+    if (attempt.kind === "unchanged") {
+      this.lastRefused = null;
+      return { outcome: "unchanged", applying: DONE };
+    }
+    if (attempt.kind === "refused") return this.refused(attempt.refusal, attempt.read);
+    return this.take(attempt.taken, attempt.kept);
+  }
+
+  /** Read the map and check it, without applying it or logging a refusal. */
+  private async attempt(): Promise<Attempt> {
     let read: MapRead;
     try {
       read = await this.deps.source.read();
     } catch (err: unknown) {
-      return this.refused(err, null);
+      return { kind: "refused", refusal: refusalOf(err), read: null };
     }
-    if (this.inForce && customerMapDigest(read.map) === this.inForce.digest) {
-      this.lastRefused = null;
-      return { outcome: "unchanged", applying: DONE };
-    }
-    let taken: TakenMap;
+    if (this.inForce && customerMapDigest(read.map) === this.inForce.digest) return { kind: "unchanged" };
     try {
-      taken = takeCustomerMap(read, this.deps.rules);
-      await this.checkSerial(taken);
+      const taken = takeCustomerMap(read, this.deps.rules);
+      const kept = await this.checkSerial(taken);
+      return { kind: "taken", taken, kept };
     } catch (err: unknown) {
-      return this.refused(err, read);
+      return { kind: "refused", refusal: refusalOf(err), read };
     }
-    return this.take(taken);
   }
 
-  /** Refuse a serial below the highest taken, or the same serial with other text (warn for an unsigned file). */
-  private async checkSerial(taken: TakenMap): Promise<void> {
+  /**
+   * Refuse a serial below the highest taken, or the same serial with other
+   * text (warn for an unsigned file). Returns the set's kept record, if any.
+   */
+  private async checkSerial(taken: TakenMap): Promise<SeenMap | null> {
     const kept = this.deps.floor ? await this.deps.floor.read() : null;
     const highest = higherOf(kept, this.highest);
-    if (!highest) return;
+    if (!highest) return kept;
     const { serial } = taken.map;
     if (serial < highest.serial) {
       if (this.deps.serials === "warn") {
@@ -162,17 +195,18 @@ export class CustomerMapPull {
           serial,
           previousSerial: highest.serial,
         });
-        return;
+        return kept;
       }
       throw new CustomerMapRefused("serial_fell", `its serial is lower than the highest taken (${highest.serial})`);
     }
     if (this.deps.serials === "rise" && serial === highest.serial && taken.digest !== highest.digest) {
       throw new CustomerMapRefused("serial_reused", `its serial is the one already taken (${highest.serial}), with other text`);
     }
+    return kept;
   }
 
   /** Put a taken map in force and apply it: customers dropped at once, new ones read from their vaults. */
-  private take(taken: TakenMap): PullResult {
+  private take(taken: TakenMap, kept: SeenMap | null): PullResult {
     const previous = this.inForce?.map.serial;
     this.inForce = taken;
     this.highest = { serial: taken.map.serial, digest: taken.digest };
@@ -184,30 +218,39 @@ export class CustomerMapPull {
       signed: taken.kid !== null,
       ...(taken.kid ? { kid: taken.kid } : {}),
     });
+    if (previous === undefined && this.deps.floor && kept === null) {
+      warn("Customer map taken with no record of the highest serial the set has taken: until the host application keeps one, a restart could take an older signed map", {
+        serial: taken.map.serial,
+        source: this.deps.source.kind,
+      });
+    }
     return { outcome: "applied", applying: this.deps.apply(taken.map) };
   }
 
-  /** A refusal: the map in force is kept, and the refusal logged once for each refused text. */
-  private refused(err: unknown, read: MapRead | null): PullResult {
-    const refusal = err instanceof CustomerMapRefused
-      ? err
-      : new CustomerMapRefused("unreadable", "the map could not be read");
+  /**
+   * A refusal: the map in force is kept, and the refusal logged once for each
+   * refused text. A bad signature is logged as a warning the first time (it
+   * may be a map read between its two writes) and as an error if the same
+   * pair is still there at the next read.
+   */
+  private refused(refusal: CustomerMapRefused, read: MapRead | null): PullResult {
     const seen = `${refusal.code}:${refusal.problem}:${read ? customerMapDigest(`${read.map}\n${read.signature ?? ""}`) : ""}`;
-    if (seen !== this.lastRefused) {
-      this.lastRefused = seen;
-      const log = TRUST_FAILURES.has(refusal.code) ? logError : warn;
-      log(
-        this.inForce
-          ? "Customer map not reloaded: the last good map stays in force"
-          : "Customer map not taken: no customer is served until a good map is read",
-        {
-          reason: refusal.code,
-          problem: refusal.problem,
-          source: this.deps.source.kind,
-          ...(this.inForce ? { serial: this.inForce.map.serial } : {}),
-        },
-      );
-    }
+    const repeated = seen === this.lastRefused;
+    if (repeated && (this.escalated || refusal.code !== "bad_signature")) return { outcome: "refused", applying: DONE };
+    const asError = TRUST_FAILURES.has(refusal.code) && (refusal.code !== "bad_signature" || repeated);
+    this.lastRefused = seen;
+    this.escalated = asError;
+    (asError ? logError : warn)(
+      this.inForce
+        ? "Customer map not reloaded: the last good map stays in force"
+        : "Customer map not taken: no customer is served until a good map is read",
+      {
+        reason: refusal.code,
+        problem: refusal.problem,
+        source: this.deps.source.kind,
+        ...(this.inForce ? { serial: this.inForce.map.serial } : {}),
+      },
+    );
     return { outcome: "refused", applying: DONE };
   }
 }
@@ -244,12 +287,14 @@ export function watchCustomerMap(
     await Promise.all([applying, registry.refreshDue()]);
   }
 
+  // None of these rejects; the catch makes sure a rejection can never escape a timer.
+  const ignore = () => undefined;
   const timers: NodeJS.Timeout[] = [];
   if (settings.source === "file") {
-    timers.push(setInterval(() => void check(), settings.reloadIntervalMs));
+    timers.push(setInterval(() => void check().catch(ignore), settings.reloadIntervalMs));
   } else {
-    timers.push(setInterval(() => void readMap(), settings.rereadIntervalMs));
-    timers.push(setInterval(() => void registry.refreshDue(), settings.reloadIntervalMs));
+    timers.push(setInterval(() => void readMap().catch(ignore), settings.rereadIntervalMs));
+    timers.push(setInterval(() => void registry.refreshDue().catch(ignore), settings.reloadIntervalMs));
   }
   for (const timer of timers) timer.unref();
 

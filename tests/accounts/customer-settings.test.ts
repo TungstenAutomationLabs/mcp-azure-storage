@@ -51,6 +51,7 @@ describe("getCustomerSettings", () => {
     expect(s.mapReadTimeoutMs).toBe(10_000);
     expect(s.publicKeys).toBeNull();
     expect(s.cellId).toBeNull();
+    expect(s.maxAgeDays).toBe(0);
     expect(s.allowUnsigned).toBe(false);
     expect(s.oldSettingNames).toEqual([]);
     expect(s.storagePrefix).toBe("kdc");
@@ -75,7 +76,8 @@ describe("getCustomerSettings", () => {
       CUSTOMER_MAP_READ_TIMEOUT_MS: "2500",
       CUSTOMER_MAP_PUBLIC_KEYS: jwksOf(signer),
       CUSTOMER_MAP_CELL_ID: TEST_CELL,
-      CUSTOMER_MAP_MAX_BYTES: "2048",
+      CUSTOMER_MAP_MAX_AGE_DAYS: "30",
+      CUSTOMER_MAP_MAX_BYTES: "9000",
       CUSTOMER_MAP_RELOAD_SECONDS: "10",
       CUSTOMER_SECRET_CACHE_SECONDS: "60",
       CUSTOMER_VAULT_TIMEOUT_MS: "1500",
@@ -87,7 +89,7 @@ describe("getCustomerSettings", () => {
     expect(s).toMatchObject({
       storagePrefix: "acme",
       maxCustomers: 120,
-      mapMaxBytes: 2048,
+      mapMaxBytes: 9000,
       reloadIntervalMs: 10_000,
       secretCacheMs: 60_000,
       vaultTimeoutMs: 1500,
@@ -98,6 +100,7 @@ describe("getCustomerSettings", () => {
       rereadIntervalMs: 90_000,
       mapReadTimeoutMs: 2500,
       cellId: TEST_CELL,
+      maxAgeDays: 30,
     });
     expect([...s.publicKeys!.keys()]).toEqual([signer.kid]);
   });
@@ -112,6 +115,8 @@ describe("getCustomerSettings", () => {
     ["CUSTOMER_MAP_CELL_ID", "SecretCellValue"],
     ["CUSTOMER_MAP_PUBLIC_KEYS", "SecretKeysValue"],
     ["CUSTOMER_MAP_ALLOW_UNSIGNED", "SecretYesValue"],
+    ["CUSTOMER_MAP_MAX_AGE_DAYS", "-4"],
+    ["CUSTOMER_MAP_MAX_AGE_DAYS", "99999"],
     ["CUSTOMER_MAP_MAX_BYTES", "12"],
     ["CUSTOMER_MAP_RELOAD_SECONDS", "-5"],
     ["CUSTOMER_SECRET_CACHE_SECONDS", "1.5"],
@@ -202,6 +207,16 @@ describe("the set-storage source", () => {
     expect(message).not.toContain("c2VjcmV0LWlzaA");
   });
 
+  it("needs CUSTOMER_MAP_MAX_BYTES large enough to read a signature when maps are signed", () => {
+    expect(refusal({ ...SET_STORAGE, CUSTOMER_MAP_MAX_BYTES: "4096" }))
+      .toContain("CUSTOMER_MAP_MAX_BYTES is not valid: at least 8192 when maps are signed");
+    expect(refusal({ ...MAP, CUSTOMER_MAP_PUBLIC_KEYS: jwksOf(signer), CUSTOMER_MAP_CELL_ID: TEST_CELL, CUSTOMER_MAP_MAX_BYTES: "4096" }))
+      .toContain("at least 8192");
+    expect(getCustomerSettings({ ...SET_STORAGE, CUSTOMER_MAP_MAX_BYTES: "8192" })!.mapMaxBytes).toBe(8192);
+    // An unsigned map file keeps v1.6.0's least value.
+    expect(getCustomerSettings({ ...MAP, CUSTOMER_MAP_MAX_BYTES: "1024" })!.mapMaxBytes).toBe(1024);
+  });
+
   it("accepts the source in any case", () => {
     expect(getCustomerSettings({ ...SET_STORAGE, CUSTOMER_MAP_SOURCE: " Set-Storage " })!.source).toBe("set-storage");
   });
@@ -217,6 +232,7 @@ describe("settings renamed in v1.7.0 (the KD_ prefix dropped)", () => {
       CUSTOMER_MAP_REREAD_SECONDS: "KD_CUSTOMER_MAP_REREAD_SECONDS",
       CUSTOMER_MAP_PUBLIC_KEYS: "KD_CUSTOMER_MAP_PUBLIC_KEYS",
       CUSTOMER_MAP_CELL_ID: "KD_CELL_ID",
+      CUSTOMER_MAP_MAX_AGE_DAYS: "KD_CUSTOMER_MAP_MAX_AGE_DAYS",
     });
   });
 
@@ -240,11 +256,13 @@ describe("settings renamed in v1.7.0 (the KD_ prefix dropped)", () => {
       KD_CUSTOMER_MAP_REREAD_SECONDS: "45",
       KD_CUSTOMER_MAP_PUBLIC_KEYS: jwksOf(signer),
       KD_CELL_ID: TEST_CELL,
+      KD_CUSTOMER_MAP_MAX_AGE_DAYS: "14",
     })!;
-    expect(s).toMatchObject({ source: "set-storage", rereadIntervalMs: 45_000, cellId: TEST_CELL });
-    expect(s.oldSettingNames.map((o) => o.oldName).sort()).toEqual(
-      ["KD_CELL_ID", "KD_CUSTOMER_MAP_PUBLIC_KEYS", "KD_CUSTOMER_MAP_REREAD_SECONDS", "KD_CUSTOMER_MAP_SOURCE"],
-    );
+    expect(s).toMatchObject({ source: "set-storage", rereadIntervalMs: 45_000, cellId: TEST_CELL, maxAgeDays: 14 });
+    expect(s.oldSettingNames.map((o) => o.oldName).sort()).toEqual([
+      "KD_CELL_ID", "KD_CUSTOMER_MAP_MAX_AGE_DAYS", "KD_CUSTOMER_MAP_PUBLIC_KEYS", "KD_CUSTOMER_MAP_REREAD_SECONDS",
+      "KD_CUSTOMER_MAP_SOURCE",
+    ]);
   });
 
   it("uses the new name's value when both are set, and records the old one as ignored", () => {

@@ -75,6 +75,18 @@ describe("serverAccountBlobReader", () => {
     expect(sdk.downloads[0].signal).toBeInstanceOf(AbortSignal);
   });
 
+  it("stops a download that does not answer after CUSTOMER_MAP_READ_TIMEOUT_MS", async () => {
+    sdk.next = () => new Promise((_resolve, reject) => {
+      const signal = sdk.downloads[sdk.downloads.length - 1].signal as AbortSignal;
+      signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    });
+    const reader = serverAccountBlobReader(config, 1024, 50);
+    const started = Date.now();
+    await expect(reader.read("a", "b")).rejects.toThrow(/aborted/);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect((sdk.downloads[0].signal as AbortSignal).aborted).toBe(true);
+  });
+
   it("makes its client once", async () => {
     sdk.next = body("x");
     const reader = serverAccountBlobReader(config, 1024, 5000);

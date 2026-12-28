@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import {
   CustomerMapRefused,
   customerMapDigest,
+  signatureRequiredBy,
   takeCustomerMap,
   trustRulesFor,
   type MapRead,
@@ -25,6 +26,8 @@ function rules(overrides: Partial<TrustRules> = {}): TrustRules {
     keys: keysOf(signer),
     signatureRequired: true,
     cellId: TEST_CELL,
+    maxAgeDays: 0,
+    now: () => 1_800_000_000_000,
     maxCustomers: 50,
     storagePrefix: "kdc",
     serverAccount: "devstoreaccount1",
@@ -97,6 +100,22 @@ describe("takeCustomerMap", () => {
     expect(refusalOf({ map: text, signature: signMap(text, signer) }, rules({ cellId: null })).code).toBe("wrong_cell");
   });
 
+  it("refuses a map signed longer ago than CUSTOMER_MAP_MAX_AGE_DAYS, when that bound is set", () => {
+    const day = 86_400;
+    const signature = signMap(text, signer, { issuedAt: 1_800_000_000 - 3 * day });
+    const now = () => 1_800_000_000_000;
+    expect(refusalOf({ map: text, signature }, rules({ maxAgeDays: 0, now })).code).toBe("taken");
+    expect(refusalOf({ map: text, signature }, rules({ maxAgeDays: 3, now })).code).toBe("taken");
+    const r = refusalOf({ map: text, signature }, rules({ maxAgeDays: 2, now }));
+    expect(r.code).toBe("too_old");
+    expect(r.message).toContain("CUSTOMER_MAP_MAX_AGE_DAYS (2)");
+  });
+
+  it("does not hold an unsigned map to the age bound (it has no issue time)", () => {
+    expect(refusalOf({ map: text, signature: null }, rules({ signatureRequired: false, keys: null, maxAgeDays: 1 })).code)
+      .toBe("taken");
+  });
+
   it("refuses a well signed map whose entries break a rule, naming the field and not the value", () => {
     const bad = JSON.stringify({ version: 1, serial: 4, customers: [mapEntry(A, { state: "secret-state-value" })] });
     const r = refusalOf({ map: bad, signature: signMap(bad, signer) });
@@ -128,6 +147,7 @@ describe("takeCustomerMap", () => {
 });
 
 describe("trustRulesFor", () => {
+  const text = mapText([mapEntry(A)], 1);
   it("requires a signature from the set's storage unless unsigned maps are allowed", () => {
     expect(trustRulesFor(testSettings({ source: "set-storage", publicKeys: keysOf(signer), cellId: TEST_CELL }), "acct")
       .signatureRequired).toBe(true);
@@ -139,6 +159,18 @@ describe("trustRulesFor", () => {
     expect(trustRulesFor(testSettings(), "acct").signatureRequired).toBe(false);
     expect(trustRulesFor(testSettings({ publicKeys: keysOf(signer), cellId: TEST_CELL }), "acct").signatureRequired)
       .toBe(true);
+  });
+
+  it("keeps requiring a map file's signature when unsigned maps are allowed (that is the set-storage source's)", () => {
+    const settings = testSettings({ publicKeys: keysOf(signer), cellId: TEST_CELL, allowUnsigned: true });
+    expect(signatureRequiredBy(settings)).toBe(true);
+    expect(refusalOf({ map: text, signature: null }, trustRulesFor(settings, "acct")).code).toBe("unsigned");
+  });
+
+  it("carries the age bound and the clock", () => {
+    const r = trustRulesFor(testSettings({ maxAgeDays: 7 }), "acct", () => 42);
+    expect(r.maxAgeDays).toBe(7);
+    expect(r.now()).toBe(42);
   });
 
   it("compares the server's own account in lower case", () => {

@@ -30,6 +30,7 @@ import { createApiKeyAuth } from "./middleware/api-key.js";
 import { getStorageConfig } from "./config.js";
 import { getCustomerSettings } from "./accounts/customer-settings.js";
 import { startCustomerMode, type CustomerMode } from "./accounts/customer-mode.js";
+import { signatureRequiredBy } from "./accounts/customer-map-trust.js";
 import { createMcpPostHandler } from "./mcp-server.js";
 import { createUploadHandler, createUploadSizeGuard } from "./upload-route.js";
 import { parseDisabledTools, splitDisabledTools } from "./utils/disabled-tools.js";
@@ -452,7 +453,7 @@ function printStartupBanner(): void {
     customerMapCustomers: customerMode ? customerMode.mappedCustomers : null,
     customerMapSource: customerSettings?.source,
     // Signed: every map taken must carry a signature that verifies.
-    customerMapSigned: customerSettings ? customerSettings.publicKeys !== null && !customerSettings.allowUnsigned : undefined,
+    customerMapSigned: customerSettings ? signatureRequiredBy(customerSettings) : undefined,
   });
   for (const line of lines) {
     console.log(line);

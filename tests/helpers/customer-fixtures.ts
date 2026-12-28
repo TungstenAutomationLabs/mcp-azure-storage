@@ -73,6 +73,7 @@ export function testSettings(overrides: Partial<CustomerSettings> = {}): Custome
     mapReadTimeoutMs: 2_000,
     publicKeys: null,
     cellId: null,
+    maxAgeDays: 0,
     allowUnsigned: false,
     secretCacheMs: 300_000,
     vaultTimeoutMs: 2_000,

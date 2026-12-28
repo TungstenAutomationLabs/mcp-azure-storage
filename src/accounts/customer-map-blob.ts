@@ -16,7 +16,9 @@
  * the container `kd-customer-map-seen` (`<cell id>.json`: the serial, the
  * map's SHA-512 digest and the key that signed it; no customer's id or
  * name). The server reads it, never writes it, so the serial it takes never
- * falls below the set's, whatever it did before a restart.
+ * falls below the set's record, whatever it did before a restart. The record
+ * is unsigned and only as safe as the account: whoever can write the account
+ * can delete it (see accounts/customer-map-pull).
  *
  * Every read is bounded at `CUSTOMER_MAP_MAX_BYTES` (only that many bytes and
  * one more are asked for; a longer answer is refused) and at
