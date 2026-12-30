@@ -49,8 +49,10 @@ COPY --from=builder /app/dist ./dist
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# Ensure the non-root user owns all application files.
-RUN chown -R appuser:appgroup /app
+# Run as the non-root user. The application's files stay owned by root and
+# readable by everyone, so the process cannot change its own code; the server
+# writes no file of its own. A recursive chown here copied every file of
+# node_modules into a new layer and took up to 30 minutes on a busy build host.
 USER appuser
 
 # Set Node.js to production mode (disables dev warnings, enables perf opts).

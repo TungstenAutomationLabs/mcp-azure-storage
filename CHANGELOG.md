@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The image's files stay owned by root** -- the runtime image no longer runs `chown -R appuser:appgroup /app` after installing the dependencies. The server still runs as `appuser`, and its code and `node_modules` stay owned by root and readable by everyone, so the process cannot change its own code (it writes no file). The step copied every file of `node_modules` into a second layer, doubling it, and took 1,815 seconds of a 33-minute build on a busy host on Dec 30, 2026.
+
 ### Fixed
 
 - **A missing blob is an answer, not a fault, in the telemetry** -- a tool call for a blob that is not there (Azure's `BlobNotFound`, HTTP 404) recorded an exception with Azure's raw message and request id on every call: about 390 a day on one deployment, Dec 23 to 29, 2026. The caller's answer is unchanged, word for word (the structured `not_found` error); the telemetry now counts it in `mcp.tool.not_found` (by tool and Azure code) and marks the tool span `mcp.tool.outcome = not_found`, with no exception and no error status. A missing container or queue is still a fault. See [`error-telemetry.ts`](src/utils/error-telemetry.ts) and the README section "Failed Tool Calls".
