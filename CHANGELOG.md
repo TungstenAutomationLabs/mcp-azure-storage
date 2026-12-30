@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A missing blob is an answer, not a fault, in the telemetry** -- a tool call for a blob that is not there (Azure's `BlobNotFound`, HTTP 404) recorded an exception with Azure's raw message and request id on every call: about 390 a day on one deployment, Dec 23 to 29, 2026. The caller's answer is unchanged, word for word (the structured `not_found` error); the telemetry now counts it in `mcp.tool.not_found` (by tool and Azure code) and marks the tool span `mcp.tool.outcome = not_found`, with no exception and no error status. A missing container or queue is still a fault. See [`error-telemetry.ts`](src/utils/error-telemetry.ts) and the README section "Failed Tool Calls".
+- **Faults recorded by their codes, never Azure's words** -- every other failed tool call still sets the span's status to ERROR and records one exception, now described by its structured code, Azure code and HTTP status (for example `backend OperationTimedOut (HTTP 500)`), with the stack's frames: never Azure's message, its request id or time, the error's message or a blob's name. The tool span carries `mcp.tool.outcome` (`ok`, `not_found` or `error`), `mcp.tool.error_code`, `mcp.tool.azure_code` and `mcp.tool.status`. `POST /upload` logs an Azure error by `errorCode`, `azureCode` and `status` instead of its message ([`error-log.ts`](src/utils/error-log.ts)); its answer to the client is unchanged.
+- **Tests** -- a missing blob read, inspected or deleted answers as v1.7.0 did and records no exception; a server error, a refusal and a missing container each still record a fault by their codes; an upload's Azure error is logged by its codes.
+
 ## [1.7.0] -- 2026-12-28
 
 ### Added

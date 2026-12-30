@@ -80,6 +80,7 @@ let _requestsCounter: Counter | null = null;
 let _errorsCounter: Counter | null = null;
 let _startsCounter: Counter | null = null;
 let _staleSessionsCounter: Counter | null = null;
+let _toolNotFoundCounter: Counter | null = null;
 
 /** Return (or lazily create) the OTel meter for this module. */
 function getMeter(): Meter {
@@ -133,6 +134,17 @@ function getStaleSessionsCounter(): Counter {
   return _staleSessionsCounter;
 }
 
+/** Return (or lazily create) the `mcp.tool.not_found` counter. */
+function getToolNotFoundCounter(): Counter {
+  if (!_toolNotFoundCounter) {
+    _toolNotFoundCounter = getMeter().createCounter("mcp.tool.not_found", {
+      description:
+        "Tool calls answered 'not found' (a blob that is not there): an answer, not a fault",
+    });
+  }
+  return _toolNotFoundCounter;
+}
+
 // -- Public API ---------------------------------------------------------------
 
 /**
@@ -183,6 +195,21 @@ export function recordError(method: string): void {
 }
 
 /**
+ * Record a tool call answered "not found" (utils/error-telemetry).
+ *
+ * @param toolName  - The tool's name, sanitised to the known set.
+ * @param azureCode - Azure's code for the answer (e.g. `"BlobNotFound"`),
+ *                    from the bounded set utils/error-telemetry treats as answers.
+ */
+export function recordToolNotFound(toolName: string | undefined, azureCode: string): void {
+  try {
+    getToolNotFoundCounter().add(1, { tool: sanitiseToolName(toolName), azure_code: azureCode });
+  } catch {
+    // Swallow -- never break the request path.
+  }
+}
+
+/**
  * Record that a stale Mcp-Session-Id header was received.
  */
 export function recordStaleSession(): void {
@@ -216,4 +243,5 @@ export function _resetForTesting(): void {
   _errorsCounter = null;
   _startsCounter = null;
   _staleSessionsCounter = null;
+  _toolNotFoundCounter = null;
 }
