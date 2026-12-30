@@ -107,9 +107,11 @@ mcp-azure-storage/
 │   │   ├── credentials.ts         # Constant-time API key comparison (SHA-256 + timingSafeEqual)
 │   │   ├── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
 │   │   ├── errors.ts              # Structured error mapping + server.tool() wrapper
+│   │   ├── error-log.ts           # Log attributes for a failure: an Azure error by its codes and status
+│   │   ├── error-telemetry.ts     # A missing blob counted as an answer; any other failure a fault, by its codes
 │   │   ├── format.ts              # Response formatting (JSON/HTML/MD) utility
 │   │   ├── log-redaction.ts       # Credential/secret redaction for log attributes and messages
-│   │   ├── metrics.ts             # OTel counters (requests, errors, stale sessions, starts)
+│   │   ├── metrics.ts             # OTel counters (requests, errors, stale sessions, starts, not-found answers)
 │   │   ├── otel-logger.ts         # Structured logger with dual console + OTel log record output
 │   │   ├── pii-scrubber.ts        # SHA-256 hashing of blob/container names in telemetry
 │   │   ├── rate-limit-key.ts      # API-key-aware rate limit identity builder
@@ -147,6 +149,7 @@ mcp-azure-storage/
 │   ├── stateless-transport.test.ts # Stateless HTTP transport contract tests
 │   ├── tls-server.test.ts         # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 │   ├── upload.test.ts             # Multipart upload endpoint tests
+│   ├── upload-error-log.test.ts   # An upload's Azure error logged by its codes, never Azure's message
 │   ├── fixtures/
 │   │   └── signed-customer-map.json # A map signed by the host application's own code (synthetic)
 │   ├── helpers/
@@ -179,7 +182,8 @@ mcp-azure-storage/
 │   │   ├── table-tools.test.ts          # Mock Azure Tables SDK
 │   │   ├── fileshare-tools.test.ts      # Mock Azure File Share SDK
 │   │   ├── utility-tools.test.ts        # base64, MIME, container name, SAS refresh, store-info
-│   │   └── structured-errors.test.ts    # Error mapping, SAS sanitisation, MCP integration
+│   │   ├── structured-errors.test.ts    # Error mapping, SAS sanitisation, MCP integration
+│   │   └── not-found-telemetry.test.ts  # A missing blob answered as before, counted, no exception
 │   ├── resources/
 │   │   ├── blob-resources.test.ts       # List cap, download guard
 │   │   ├── queue-resources.test.ts      # List cap, properties
@@ -187,6 +191,8 @@ mcp-azure-storage/
 │   │   └── fileshare-resources.test.ts  # List cap, size guard
 │   ├── utils/
 │   │   ├── content-disposition.test.ts  # RFC 6266/8187 Content-Disposition builder
+│   │   ├── error-log.test.ts           # Azure errors logged by their codes and status
+│   │   ├── error-telemetry.test.ts     # Answers and faults on the tool span, bounded values only
 │   │   ├── format.test.ts              # JSON/HTML/MD formatting
 │   │   ├── log-redaction.test.ts       # Credential redaction in log attributes/messages
 │   │   ├── metrics.test.ts             # OTel counter utilities and tool-name sanitisation
@@ -1333,6 +1339,12 @@ The [`otel-logger`](src/utils/otel-logger.ts) provides `debug()`, `info()`, `war
 - **Console** -- filtered by `OTEL_LOG_MIN_SEVERITY` (e.g. `WARN` suppresses `info` and `debug` output)
 - **OpenTelemetry log records** -- with automatic trace correlation (`trace_id`, `span_id`) so logs appear alongside their parent spans in Application Insights
 
+### Failed Tool Calls
+
+A blob that is not there (Azure's `BlobNotFound`, HTTP 404) is an answer, not a fault: callers read optional files and check whether a file is there, and are told "not found". The caller's answer is the structured `not_found` error, unchanged. The telemetry counts it in `mcp.tool.not_found` (by `tool` and `azure_code`) and marks the tool span with `mcp.tool.outcome = not_found` and `mcp.tool.azure_code`; it records no exception and leaves the span's status unset, so the span counts as a success. A missing container or queue is still a fault.
+
+Every other failure is a fault: the tool span's status is ERROR and one exception is recorded, its type the Azure code (else the error's name), its message the structured code, Azure code and HTTP status (for example `backend OperationTimedOut (HTTP 500)`), and its stack the frames alone. The span carries `mcp.tool.outcome = error`, `mcp.tool.error_code`, `mcp.tool.azure_code` and `mcp.tool.status`; a call that succeeds carries `mcp.tool.outcome = ok`. Azure's own message (with its request id and time), the error's message and a blob's name never reach the telemetry; the caller's answer keeps the full message. `POST /upload` logs an Azure error the same way, by `errorCode`, `azureCode` and `status`.
+
 ### Dashboard
 
 When OTel is enabled, an Azure Workbook is deployed with four tabs:
@@ -1719,6 +1731,7 @@ tests/
 ├── stateless-transport.test.ts    # Stateless HTTP transport contract tests
 ├── tls-server.test.ts             # TLS termination, key exchange (hybrid post-quantum) and certificate hot-reload
 ├── upload.test.ts                 # Multipart upload endpoint tests
+├── upload-error-log.test.ts       # An upload's Azure error logged by its codes, never Azure's message
 ├── accounts/                      # Customer map: names, settings, signature, sources, reading again, vault reads, registry
 │   └── account-isolation.test.ts  # Each key reaches its own account alone (all tools, resources, SAS, upload)
 ├── middleware/
@@ -1732,7 +1745,8 @@ tests/
 │   ├── table-tools.test.ts
 │   ├── fileshare-tools.test.ts
 │   ├── utility-tools.test.ts
-│   └── structured-errors.test.ts  # Error mapping, SAS sanitisation, MCP integration
+│   ├── structured-errors.test.ts  # Error mapping, SAS sanitisation, MCP integration
+│   └── not-found-telemetry.test.ts # A missing blob answered as before, counted, no exception
 ├── resources/                     # vi.hoisted + vi.mock for the SDK clients
 │   ├── blob-resources.test.ts
 │   ├── queue-resources.test.ts
@@ -1740,6 +1754,8 @@ tests/
 │   └── fileshare-resources.test.ts
 ├── utils/
 │   ├── content-disposition.test.ts  # RFC 6266/8187 Content-Disposition builder
+│   ├── error-log.test.ts            # Azure errors logged by their codes and status
+│   ├── error-telemetry.test.ts      # Answers and faults on the tool span, bounded values only
 │   ├── format.test.ts               # JSON/HTML/MD formatting
 │   ├── log-redaction.test.ts        # Credential redaction tests
 │   ├── metrics.test.ts              # OTel counter and tool-name sanitisation tests

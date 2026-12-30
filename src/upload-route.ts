@@ -48,6 +48,7 @@ import {
 } from "./config.js";
 import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
 import { debug, error as logError } from "./utils/otel-logger.js";
+import { errorLogAttributes } from "./utils/error-log.js";
 
 // -- BlobServiceClient for /upload --------------------------------------------
 // One client per account configuration, reused across uploads as the single
@@ -312,7 +313,8 @@ export function createUploadHandler(maxUploadBytes: number) {
         uploadError = err instanceof Error ? err : new Error(String(err));
         const msg = uploadError.message;
         if (msg !== "client_aborted" && msg !== "too_large" && msg !== "missing_field") {
-          logError("Upload stream error (caught safety net)", { error: msg, ...accountLogAttributes(account) });
+          // An Azure error by its codes and status, never Azure's own message (utils/error-log).
+          logError("Upload stream error (caught safety net)", { ...errorLogAttributes(uploadError), ...accountLogAttributes(account) });
         } else {
           debug(`Upload stream terminated: ${msg}`);
         }
@@ -452,7 +454,9 @@ export function createUploadHandler(maxUploadBytes: number) {
           return;
         }
 
-        logError("Upload error", { error: message, ...accountLogAttributes(account) });
+        // An Azure error by its codes and status, never Azure's own message (utils/error-log);
+        // the client's answer below keeps the message.
+        logError("Upload error", { ...errorLogAttributes(error), ...accountLogAttributes(account) });
         if (!res.headersSent) {
           const isTimeout = message.includes("timeout") || message.includes("ETIMEDOUT");
           const status = isTimeout ? 504 : 500;

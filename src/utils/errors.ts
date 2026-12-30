@@ -18,6 +18,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { trace, SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import { maybeScrubBlobName, maybeScrubContainerName, REDACTED_PLACEHOLDER } from "./pii-scrubber.js";
+import { recordToolFailure } from "./error-telemetry.js";
 
 // ── Structured error shape ───────────────────────────────────────────────────
 
@@ -205,7 +206,7 @@ const ARCHIVED_CODES = new Set([
  * We duck-type rather than importing RestError to avoid pulling in the
  * Azure SDK at the utils level. RestError always has `statusCode` and `code`.
  */
-function isRestError(err: unknown): err is {
+export function isRestError(err: unknown): err is {
   name: string;
   message: string;
   statusCode?: number;
@@ -538,15 +539,16 @@ export function wrapToolErrorHandler(server: McpServer): void {
               }
             }
 
+            span.setAttribute("mcp.tool.outcome", "ok");
             span.setStatus({ code: SpanStatusCode.OK });
             return result;
           } catch (err: unknown) {
             const structured = mapRestError(err);
-            const errMsg = structured.message || "Tool handler error";
-            span.setStatus({ code: SpanStatusCode.ERROR, message: errMsg });
-            if (err instanceof Error) {
-              span.recordException(err);
-            }
+            // The telemetry records a blob that is not there as an answer, and
+            // any other failure as a fault, by its codes and status alone:
+            // never Azure's message, its request id or a blob's name
+            // (utils/error-telemetry). The caller's answer is unchanged.
+            recordToolFailure(span, toolName, err, structured);
             throw new Error(JSON.stringify({ error: structured }));
           } finally {
             span.end();

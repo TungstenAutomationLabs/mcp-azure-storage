@@ -14,6 +14,7 @@ import {
   recordError,
   recordStaleSession,
   recordServerStart,
+  recordToolNotFound,
   sanitiseToolName,
   KNOWN_TOOLS,
   _resetForTesting,
@@ -172,6 +173,37 @@ describe("metrics utility", () => {
         "mcp.requests.errors",
         expect.objectContaining({ description: expect.any(String) }),
       );
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // recordToolNotFound
+  // -------------------------------------------------------------------------
+
+  describe("recordToolNotFound", () => {
+    it("counts the answer by tool and Azure code", () => {
+      recordToolNotFound("blob-read", "BlobNotFound");
+
+      expect(mockCreateCounter).toHaveBeenCalledWith(
+        "mcp.tool.not_found",
+        expect.objectContaining({ description: expect.any(String) }),
+      );
+      expect(mockCounterAdd).toHaveBeenCalledTimes(1);
+      expect(mockCounterAdd).toHaveBeenCalledWith(1, { tool: "blob-read", azure_code: "BlobNotFound" });
+    });
+
+    it('sanitises an unknown tool name to "unknown"', () => {
+      recordToolNotFound("../../etc/passwd", "BlobNotFound");
+
+      expect(mockCounterAdd).toHaveBeenCalledWith(1, { tool: "unknown", azure_code: "BlobNotFound" });
+    });
+
+    it("never throws when the counter does", () => {
+      mockCounterAdd.mockImplementation(() => {
+        throw new Error("exporter down");
+      });
+
+      expect(() => recordToolNotFound("blob-read", "BlobNotFound")).not.toThrow();
     });
   });
 
