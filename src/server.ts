@@ -27,7 +27,8 @@ import cors from "cors";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { createApiKeyAuth } from "./middleware/api-key.js";
-import { getStorageConfig } from "./config.js";
+import { getStorageConfig, storageAuthMode } from "./config.js";
+import { identitySettingsFromEnv } from "./utils/identity-credential.js";
 import { getCustomerSettings } from "./accounts/customer-settings.js";
 import { startCustomerMode, type CustomerMode } from "./accounts/customer-mode.js";
 import { signatureRequiredBy } from "./accounts/customer-map-trust.js";
@@ -454,6 +455,8 @@ function printStartupBanner(): void {
     customerMapSource: customerSettings?.source,
     // Signed: every map taken must carry a signature that verifies.
     customerMapSigned: customerSettings ? signatureRequiredBy(customerSettings) : undefined,
+    storageAuth: storageAuthMode(getStorageConfig()),
+    storageIdentity: identitySettingsFromEnv().clientId ? "user-assigned" : "system-assigned",
   });
   for (const line of lines) {
     console.log(line);

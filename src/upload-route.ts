@@ -49,26 +49,25 @@ import {
 import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
 import { debug, error as logError } from "./utils/otel-logger.js";
 import { errorLogAttributes } from "./utils/error-log.js";
+import { identityErrorMessage, isIdentityError } from "./utils/errors.js";
 
 // -- BlobServiceClient for /upload --------------------------------------------
 // One client per account configuration, reused across uploads as the single
-// client of earlier versions was (a managed identity credential keeps its
-// token). Keyed by the configuration object itself: the server's own is one
-// object for the life of the process, and a customer's is a new object each
-// time its secrets are read, so a client is never shared between accounts and
-// one built with an old key is dropped with it.
-const uploadClients = new WeakMap<StorageConfig, Promise<BlobServiceClient>>();
+// client of earlier versions was. With managed identity every client shares
+// the server's one credential, which keeps its token. Keyed by the
+// configuration object itself: the server's own is one object for the life of
+// the process, and a customer's is a new object each time its secrets are
+// read, so a client is never shared between accounts and one built with an
+// old key is dropped with it.
+const uploadClients = new WeakMap<StorageConfig, BlobServiceClient>();
 
-function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServiceClient> {
-  const known = uploadClients.get(config);
-  if (known) return known;
-  const created = getCredential(config).then(
-    (credential) => new BlobServiceClient(getServiceUrl(config, "blob"), credential),
-  );
-  uploadClients.set(config, created);
-  // A failure is not kept: the next upload tries again.
-  created.catch(() => uploadClients.delete(config));
-  return created;
+async function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServiceClient> {
+  let client = uploadClients.get(config);
+  if (!client) {
+    client = new BlobServiceClient(getServiceUrl(config, "blob"), getCredential(config));
+    uploadClients.set(config, client);
+  }
+  return client;
 }
 
 /**
@@ -433,7 +432,11 @@ export function createUploadHandler(maxUploadBytes: number) {
       } catch (error: unknown) {
         if (responded) return;
         responded = true;
-        const message = error instanceof Error ? error.message : "Upload failed";
+        // A managed identity that could not get a token is answered by the
+        // error's name alone: its message can name the identity (utils/errors).
+        const message = isIdentityError(error)
+          ? identityErrorMessage(error)
+          : error instanceof Error ? error.message : "Upload failed";
 
         // Check if client aborted -- no point responding to a dead connection
         if (message === "client_aborted") {

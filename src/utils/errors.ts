@@ -201,6 +201,33 @@ const ARCHIVED_CODES = new Set([
 ]);
 
 /**
+ * The names of `@azure/identity`'s errors: the managed identity could not
+ * get a token (no identity, no role to ask for one, or the token endpoint
+ * failed). Matched by name, so this module never loads the package.
+ */
+const IDENTITY_ERROR_NAMES = new Set([
+  "CredentialUnavailableError",
+  "AuthenticationError",
+  "AggregateAuthenticationError",
+  "AuthenticationRequiredError",
+]);
+
+/**
+ * Whether `err` is an `@azure/identity` error: the server's managed identity
+ * could not get a token. Its message can name the identity's client id and
+ * the token endpoint, so it is never passed on or logged; callers use
+ * {@link identityErrorMessage}.
+ */
+export function isIdentityError(err: unknown): err is Error {
+  return err instanceof Error && IDENTITY_ERROR_NAMES.has(err.name);
+}
+
+/** The caller-safe message for an identity error: the error's name alone. */
+export function identityErrorMessage(err: Error): string {
+  return `The server's managed identity could not get a token for Azure Storage (${err.name}).`;
+}
+
+/**
  * Type guard for Azure SDK RestError instances.
  *
  * We duck-type rather than importing RestError to avoid pulling in the
@@ -301,6 +328,17 @@ export function mapRestError(err: unknown): StructuredError {
         ...(typeof e.field === "string" ? { field: e.field } : {}),
       };
     }
+  }
+
+  // ── Managed identity could not get a token ─────────────────────────────
+
+  if (isIdentityError(err)) {
+    return {
+      code: "backend",
+      status: null,
+      message: identityErrorMessage(err),
+      retryable: false,
+    };
   }
 
   // ── Azure RestError ────────────────────────────────────────────────────

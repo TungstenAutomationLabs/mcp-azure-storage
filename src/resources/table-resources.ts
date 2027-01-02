@@ -12,18 +12,12 @@
  */
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
-import {
-  TableServiceClient,
-  TableClient,
-  AzureNamedKeyCredential,
-} from "@azure/data-tables";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import type { TableClient } from "@azure/data-tables";
+import type { StorageConfig } from "../config.js";
+import { createTableClients } from "../utils/table-clients.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
-
-/** Maximum number of cached TableClient instances to prevent unbounded memory growth. */
-const MAX_TABLE_CLIENT_CACHE = 100;
 
 /**
  * Registers all Table Storage MCP resources on the given server instance.
@@ -33,28 +27,13 @@ const MAX_TABLE_CLIENT_CACHE = 100;
  *   this account alone.
  */
 export function registerTableResources(server: McpServer, config: StorageConfig): void {
-  const tableCredential = new AzureNamedKeyCredential(config.accountName, config.accountKey);
-  const tableServiceUrl = getServiceUrl(config, "table");
-  const isInsecure = tableServiceUrl.startsWith("http://");
-  const tableClientOptions = isInsecure ? { allowInsecureConnection: true } : {};
-  const tableServiceClient = new TableServiceClient(tableServiceUrl, tableCredential, tableClientOptions);
-
-  // Per-account cache of TableClient instances keyed by table name.
-  const tableClientCache = new Map<string, TableClient>();
+  // The managed identity with AZURE_USE_MANAGED_IDENTITY=true, else the key.
+  const clients = createTableClients(config);
+  const tableServiceClient = clients.service;
 
   /** Returns a cached TableClient for the given table name, creating one if needed. */
   function getTableClient(tableName: string): TableClient {
-    let client = tableClientCache.get(tableName);
-    if (!client) {
-      // Evict oldest entry if cache is full (simple FIFO eviction)
-      if (tableClientCache.size >= MAX_TABLE_CLIENT_CACHE) {
-        const oldestKey = tableClientCache.keys().next().value;
-        if (oldestKey) tableClientCache.delete(oldestKey);
-      }
-      client = new TableClient(tableServiceUrl, tableName, tableCredential, tableClientOptions);
-      tableClientCache.set(tableName, client);
-    }
-    return client;
+    return clients.table(tableName);
   }
 
   // ── 1. List Tables (static resource) ───────────────────────

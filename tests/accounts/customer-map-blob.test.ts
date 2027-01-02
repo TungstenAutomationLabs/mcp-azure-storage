@@ -45,6 +45,7 @@ import {
 import { CustomerMapRefused, customerMapDigest } from "../../src/accounts/customer-map-trust.js";
 import { getStorageConfig, type StorageConfig } from "../../src/config.js";
 import { fakeBlobs } from "../helpers/customer-fixtures.js";
+import { storageIdentityCredential } from "../../src/utils/identity-credential.js";
 
 const config: StorageConfig = {
   ...getStorageConfig(),
@@ -85,6 +86,15 @@ describe("serverAccountBlobReader", () => {
     await expect(reader.read("a", "b")).rejects.toThrow(/aborted/);
     expect(Date.now() - started).toBeLessThan(2000);
     expect((sdk.downloads[0].signal as AbortSignal).aborted).toBe(true);
+  });
+
+  it("with managed identity and no key, reads with the server's one identity credential", async () => {
+    sdk.next = body('{"version":1}');
+    const identityConfig: StorageConfig = { ...config, accountKey: "", useManagedIdentity: true };
+    const reader = serverAccountBlobReader(identityConfig, 1024, 5000);
+    expect(await reader.read("kd-customer-map", "map.json")).toBe('{"version":1}');
+    expect(sdk.constructed).toHaveLength(1);
+    expect(sdk.constructed[0].credential).toBe(storageIdentityCredential());
   });
 
   it("makes its client once", async () => {

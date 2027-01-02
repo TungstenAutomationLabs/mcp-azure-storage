@@ -3,7 +3,7 @@
 This document lists the open-source libraries used by **mcp-azure-storage**,
 together with their resolved versions and licence identifiers.
 
-> **Generated:** Dec 28, 2026, from the installed dependency tree (`package-lock.json`) of v1.7.0
+> **Generated:** Dec 28, 2026, from the installed dependency tree (`package-lock.json`) of v1.7.0; `tsx` updated to 4.23.18 (MIT, development only) on Jan 2, 2027, for v1.8.0
 > **Project licence:** Apache-2.0 (see [LICENSE](LICENSE))
 
 ---
@@ -74,7 +74,7 @@ They are **not** included in the production Docker image or runtime bundle.
 | `@types/supertest` | 7.2.1 | MIT | [github.com/DefinitelyTyped/DefinitelyTyped](https://github.com/DefinitelyTyped/DefinitelyTyped) |
 | `@vitest/coverage-v8` | 5.1.2 | MIT | [github.com/vitest-dev/vitest](https://github.com/vitest-dev/vitest) |
 | `supertest` | 7.3.2 | MIT | [github.com/ladjs/supertest](https://github.com/ladjs/supertest) |
-| `tsx` | 4.23.16 | MIT | [github.com/privatenumber/tsx](https://github.com/privatenumber/tsx) |
+| `tsx` | 4.23.18 | MIT | [github.com/privatenumber/tsx](https://github.com/privatenumber/tsx) |
 | `typescript` | 7.1.2 | Apache-2.0 | [github.com/microsoft/TypeScript](https://github.com/microsoft/TypeScript) |
 | `vite` | 7.3.8 | MIT | [github.com/vitejs/vite](https://github.com/vitejs/vite) |
 | `vitest` | 5.1.2 | MIT | [github.com/vitest-dev/vitest](https://github.com/vitest-dev/vitest) |

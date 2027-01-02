@@ -23,11 +23,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { formatSchema, formatResponse } from "../utils/format.js";
-import {
-  ShareServiceClient,
-  StorageSharedKeyCredential,
-} from "@azure/storage-file-share";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import type { StorageConfig } from "../config.js";
+import { createShareServiceClient } from "../utils/fileshare-client.js";
 
 /**
  * Register all 8 File Share tools on the given MCP server.
@@ -41,11 +38,8 @@ import { type StorageConfig, getServiceUrl } from "../config.js";
  */
 export function registerFileShareTools(server: McpServer, config: StorageConfig): void {
   // Singleton client — shared across all file share tool calls for connection reuse.
-  const credential = new StorageSharedKeyCredential(
-    config.accountName,
-    config.accountKey
-  );
-  const shareServiceClient = new ShareServiceClient(getServiceUrl(config, "file"), credential);
+  // The managed identity with AZURE_USE_MANAGED_IDENTITY=true, else the key.
+  const shareServiceClient = createShareServiceClient(config);
 
   // ── SHARE MANAGEMENT ─────────────────────────────────────────────────────
 

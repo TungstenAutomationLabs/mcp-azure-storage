@@ -15,8 +15,8 @@
  */
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { BlobServiceClient, StorageSharedKeyCredential } from "@azure/storage-blob";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import { BlobServiceClient } from "@azure/storage-blob";
+import { type StorageConfig, getCredential, getServiceUrl } from "../config.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -32,8 +32,8 @@ const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
  *   this account alone.
  */
 export function registerBlobResources(server: McpServer, config: StorageConfig): void {
-  const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
-  const blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), credential);
+  // The managed identity with AZURE_USE_MANAGED_IDENTITY=true, else the key.
+  const blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), getCredential(config));
 
   // ── 1. List Containers (static resource) ───────────────────
   server.resource(

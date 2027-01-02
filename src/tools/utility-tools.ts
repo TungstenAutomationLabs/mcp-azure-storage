@@ -33,6 +33,7 @@ import {
   validateBlobPermissions,
   validateContainerPermissions,
   getBlobServiceBaseUrl,
+  storageAuthMode,
 } from "../config.js";
 import { parseDisabledTools } from "../utils/disabled-tools.js";
 import { describeEndpoint } from "../utils/safe-url.js";
@@ -359,16 +360,7 @@ export function registerUtilityTools(server: McpServer, config: StorageConfig): 
       const disabledTools = [...disabledSet].sort();
 
       // ── Auth mode detection ──
-      const hasKey = config.accountKey.length > 0;
-      const usesMI = config.useManagedIdentity;
-      let authMode: "managed_identity" | "shared_key" | "dual";
-      if (hasKey && usesMI) {
-        authMode = "dual";
-      } else if (usesMI) {
-        authMode = "managed_identity";
-      } else {
-        authMode = "shared_key";
-      }
+      const authMode = storageAuthMode(config);
 
       // ── Blob service URL ──
       // Shown without query, fragment or user-info: a SAS token or

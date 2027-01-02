@@ -16,6 +16,7 @@
 
 import type { TokenCredential } from "@azure/identity";
 import type { SecretClient } from "@azure/keyvault-secrets";
+import { loadManagedIdentityCredential } from "../utils/identity-credential.js";
 
 /** Why a secret could not be read: bounded codes for logs, never a value or an address. */
 export type VaultFailure =
@@ -72,10 +73,7 @@ export function createKeyVaultSecretReader(clientId: string | undefined): Secret
   async function clientFor(vaultUrl: string): Promise<SecretClient> {
     const known = clients.get(vaultUrl);
     if (known) return known;
-    if (!credential) {
-      const { ManagedIdentityCredential } = await import("@azure/identity");
-      credential = clientId ? new ManagedIdentityCredential({ clientId }) : new ManagedIdentityCredential();
-    }
+    credential ??= await loadManagedIdentityCredential(clientId);
     const { SecretClient: Client } = await import("@azure/keyvault-secrets");
     const client = new Client(vaultUrl, credential);
     clients.set(vaultUrl, client);

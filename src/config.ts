@@ -3,29 +3,35 @@
  *
  * Supports two credential modes:
  *
- *  1. **Shared Key** (default) — uses `AZURE_STORAGE_ACCOUNT_KEY` to create a
- *     `StorageSharedKeyCredential`. Required for local dev, Azurite, and SAS
- *     token generation.
+ *  1. **Shared Key** (default): uses `AZURE_STORAGE_ACCOUNT_KEY`, and each client
+ *     signs its requests with the account key. Used for local development,
+ *     Azurite, and signed links (SAS).
  *
- *  2. **Managed Identity** — uses `DefaultAzureCredential` from `@azure/identity`
- *     for keyless authentication. Enabled by setting `AZURE_USE_MANAGED_IDENTITY=true`.
- *     Requires RBAC role assignments (Blob/Queue/Table Data Contributor) on the
- *     storage account for the managed identity. The infrastructure in
- *     `infra/main.bicep` already provisions these roles.
+ *  2. **Managed Identity**, with `AZURE_USE_MANAGED_IDENTITY=true`: every client
+ *     (blob, queue, table and file share; the tools, the resources, the upload
+ *     route and the customer map reader) signs in with the server's one
+ *     managed identity credential (utils/identity-credential): the
+ *     user-assigned identity `AZURE_CLIENT_ID` names, else the system-assigned
+ *     identity. No key is needed to register a tool or to serve a request.
+ *     The identity needs a data role on the account for each service it uses
+ *     (Storage Blob Data Contributor, Storage Queue Data Contributor, Storage
+ *     Table Data Contributor, Storage File Data Privileged Contributor);
+ *     `infra/main.bicep` grants the first three on an account it makes.
  *
  * When managed identity is enabled:
- *  - Data operations (read, write, list, delete) use `DefaultAzureCredential`.
- *  - SAS token generation requires a shared key OR uses User Delegation SAS.
- *    If `AZURE_STORAGE_ACCOUNT_KEY` is also set, it is used exclusively for
- *    SAS generation. If not, SAS tools will attempt User Delegation SAS
- *    (requires the identity to have `Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey` permission).
+ *  - Data operations (read, write, list, delete) use the identity, whether or
+ *    not `AZURE_STORAGE_ACCOUNT_KEY` is also set.
+ *  - Signed links (SAS) are signed with `AZURE_STORAGE_ACCOUNT_KEY`, when it
+ *    is set. Without it, a tool that signs a link answers a structured error
+ *    and every other tool is unaffected.
  *
  * Required environment variables:
  *  - `AZURE_STORAGE_ACCOUNT_NAME` — the storage account name (e.g. "mystorageaccount")
  *  - `AZURE_STORAGE_ACCOUNT_KEY`  — required unless `AZURE_USE_MANAGED_IDENTITY=true`
  *
  * Optional environment variables:
- *  - `AZURE_USE_MANAGED_IDENTITY` — set to "true" to use DefaultAzureCredential
+ *  - `AZURE_USE_MANAGED_IDENTITY` -- set to "true" to sign in with the managed identity
+ *  - `AZURE_CLIENT_ID`            -- the user-assigned identity's client id (else the system-assigned identity)
  *  - `SAS_EXPIRY_HOURS`           — default SAS token lifetime in hours (default: 24)
  *  - `SAS_DEFAULT_PERMISSIONS`    — default SAS permission string (default: "rl")
  *  - `SAS_MAX_EXPIRY_MINUTES`     — ceiling for SAS token lifetime in minutes (default: 1440 = 24h)
@@ -46,6 +52,7 @@ import {
 } from "@azure/storage-blob";
 import type { TokenCredential } from "@azure/identity";
 import { describeEndpoint } from "./utils/safe-url.js";
+import { storageIdentityCredential } from "./utils/identity-credential.js";
 
 /** Allowed SAS protocol values (normalised to lowercase). */
 export type SasProtocolValue = "https" | "https,http";
@@ -89,9 +96,9 @@ let _config: StorageConfig | null = null;
  * Return the storage configuration, reading from environment variables on
  * first call. Throws immediately if required variables are missing (fail-fast).
  *
- * In managed identity mode, `AZURE_STORAGE_ACCOUNT_KEY` is optional — data
- * operations use `DefaultAzureCredential` instead. The key is still accepted
- * as a fallback for SAS token generation.
+ * In managed identity mode, `AZURE_STORAGE_ACCOUNT_KEY` is optional: every
+ * client signs in with the managed identity instead. The key, when set, is
+ * still used to sign links (SAS).
  *
  * @returns The cached StorageConfig singleton.
  * @throws {Error} If AZURE_STORAGE_ACCOUNT_NAME is not set, or if neither
@@ -224,15 +231,30 @@ export function getServiceUrl(config: StorageConfig, service: StorageService): s
 /**
  * Check whether a shared key is available for SAS token generation.
  *
- * SAS tokens require a `StorageSharedKeyCredential`. When running in
- * managed-identity-only mode (no key), SAS tools must use User Delegation
- * SAS or return a clear error.
+ * SAS tokens are signed with a `StorageSharedKeyCredential`. When running in
+ * managed-identity-only mode (no key), a tool that signs a link answers a
+ * structured error.
  *
  * @param config - The account's configuration (the request's account).
  * @returns `true` if the account has a non-empty shared key.
  */
 export function hasSharedKey(config: StorageConfig): boolean {
   return config.accountKey.length > 0;
+}
+
+/** How an account is signed in to: its key, its managed identity, or the identity with the key for links. */
+export type StorageAuthMode = "managed_identity" | "shared_key" | "dual";
+
+/**
+ * How `config`'s account is signed in to: `managed_identity` (the identity
+ * alone), `dual` (the identity, with the key kept to sign links) or
+ * `shared_key` (the key alone).
+ *
+ * @param config - The account's configuration (the request's account).
+ */
+export function storageAuthMode(config: StorageConfig): StorageAuthMode {
+  if (!config.useManagedIdentity) return "shared_key";
+  return hasSharedKey(config) ? "dual" : "managed_identity";
 }
 
 /**
@@ -245,38 +267,49 @@ export function hasSharedKey(config: StorageConfig): boolean {
 export function getSharedKeyCredential(config: StorageConfig): StorageSharedKeyCredential {
   if (!config.accountKey) {
     throw new Error(
-      "Shared key not available. SAS token generation requires AZURE_STORAGE_ACCOUNT_KEY. " +
-      "Set the key alongside managed identity, or use User Delegation SAS."
+      "Signed links need the storage account key, and this server signs in with its managed identity " +
+      "alone. Set AZURE_STORAGE_ACCOUNT_KEY as well to sign links."
     );
   }
   return new StorageSharedKeyCredential(config.accountName, config.accountKey);
 }
 
 /**
- * Return the appropriate credential for data operations (read, write, list, delete).
+ * The credential every client of `config`'s account signs in with.
  *
- * - In **shared key mode** (default): returns a `StorageSharedKeyCredential`.
- * - In **managed identity mode**: returns a `DefaultAzureCredential` from
- *   `@azure/identity`, which automatically discovers the best available
- *   credential (managed identity in Azure, Azure CLI locally, etc.).
+ * - With managed identity (`useManagedIdentity`): the server's one managed
+ *   identity credential, the same object for every client and request
+ *   (utils/identity-credential). No key credential is made, so none is
+ *   needed.
+ * - Otherwise: a shared key credential for the account, made by
+ *   `keyCredential` (each storage package has its own class: the blob, queue
+ *   and file share `StorageSharedKeyCredential`, the table
+ *   `AzureNamedKeyCredential`).
  *
- * The returned credential is suitable for constructing any Azure Storage
- * SDK client (BlobServiceClient, QueueServiceClient, etc.).
+ * @param config        - The account's configuration (the request's account).
+ * @param keyCredential - Makes the package's shared key credential.
+ * @returns A credential the package's clients accept.
+ */
+export function accountCredential<K>(
+  config: StorageConfig,
+  keyCredential: (accountName: string, accountKey: string) => K,
+): K | TokenCredential {
+  if (config.useManagedIdentity) return storageIdentityCredential();
+  return keyCredential(config.accountName, config.accountKey);
+}
+
+/**
+ * The credential for blob operations (read, write, list, delete) on
+ * `config`'s account: the managed identity with `useManagedIdentity`, else
+ * the account's shared key (see {@link accountCredential}).
  *
  * @param config - The account's configuration (the request's account).
  * @returns A credential object accepted by Azure Storage SDK clients.
  */
-export async function getCredential(
+export function getCredential(
   config: StorageConfig,
-): Promise<StorageSharedKeyCredential | TokenCredential> {
-  if (config.useManagedIdentity) {
-    // Dynamic import to avoid pulling in @azure/identity when not needed.
-    // This package is already a dependency in package.json.
-    const { DefaultAzureCredential } = await import("@azure/identity");
-    return new DefaultAzureCredential();
-  }
-
-  return new StorageSharedKeyCredential(config.accountName, config.accountKey);
+): StorageSharedKeyCredential | TokenCredential {
+  return accountCredential(config, (name, key) => new StorageSharedKeyCredential(name, key));
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
