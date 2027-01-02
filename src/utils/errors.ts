@@ -225,11 +225,6 @@ export function identityErrorKind(err: unknown): string | null {
   return IDENTITY_ERROR_KINDS.get(err.name) ?? null;
 }
 
-/** Whether `err` is an `@azure/identity` error: the server's managed identity could not get a token. */
-export function isIdentityError(err: unknown): err is Error {
-  return identityErrorKind(err) !== null;
-}
-
 /** The caller-safe message for an identity error of `kind` (from {@link identityErrorKind}). */
 export function identityErrorMessage(kind: string): string {
   return `The server's managed identity could not get a token for Azure Storage (${kind}).`;

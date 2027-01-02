@@ -70,26 +70,23 @@ async function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServi
   return client;
 }
 
+/** What a client is told when an upload fails. */
+interface UploadFailureAnswer {
+  code: ErrorCode;
+  error: string;
+  suggestion: string;
+}
+
+const CHECK_LOGS = "Upload failed. Check server logs for details.";
+
 /**
  * What a client is told when an upload fails: the structured error's code and
- * a fixed sentence for it, never the error's own text (Azure's message
- * carries its request id and time, and an identity error's can name the
- * identity). The cause is in the log, by its codes (utils/error-log).
+ * a fixed sentence for it, each answer built here from literals, never the
+ * error's own text (Azure's message carries its request id and time, and an
+ * identity error's can name the identity). The cause is in the log, by its
+ * codes (utils/error-log).
  */
-const UPLOAD_FAILURE_WORDS: Readonly<Record<ErrorCode, string>> = {
-  not_found: "The container does not exist.",
-  already_exists: "The blob already exists.",
-  lease_lost: "The blob is leased by another client.",
-  immutable: "The blob is protected by an immutability policy or legal hold.",
-  archived: "The blob is archived.",
-  too_large: "File too large",
-  rate_limited: "Azure Storage is busy; try again later.",
-  invalid: "Azure Storage refused the request as invalid.",
-  forbidden: "Azure Storage refused the request.",
-  backend: "The upload failed.",
-};
-
-function uploadFailureAnswer(error: unknown, isTimeout: boolean): { code: ErrorCode; error: string; suggestion: string } {
+function uploadFailureAnswer(error: unknown, isTimeout: boolean): UploadFailureAnswer {
   if (isTimeout) {
     return {
       code: "backend",
@@ -98,12 +95,31 @@ function uploadFailureAnswer(error: unknown, isTimeout: boolean): { code: ErrorC
     };
   }
   const identityKind = identityErrorKind(error);
-  const code = mapRestError(error).code;
-  return {
-    code,
-    error: identityKind ? identityErrorMessage(identityKind) : UPLOAD_FAILURE_WORDS[code],
-    suggestion: "Upload failed. Check server logs for details.",
-  };
+  if (identityKind) {
+    return { code: "backend", error: identityErrorMessage(identityKind), suggestion: CHECK_LOGS };
+  }
+  switch (mapRestError(error).code) {
+    case "not_found":
+      return { code: "not_found", error: "The container does not exist.", suggestion: CHECK_LOGS };
+    case "already_exists":
+      return { code: "already_exists", error: "The blob already exists.", suggestion: CHECK_LOGS };
+    case "lease_lost":
+      return { code: "lease_lost", error: "The blob is leased by another client.", suggestion: CHECK_LOGS };
+    case "immutable":
+      return { code: "immutable", error: "The blob is protected by an immutability policy or legal hold.", suggestion: CHECK_LOGS };
+    case "archived":
+      return { code: "archived", error: "The blob is archived.", suggestion: CHECK_LOGS };
+    case "too_large":
+      return { code: "too_large", error: "File too large", suggestion: CHECK_LOGS };
+    case "rate_limited":
+      return { code: "rate_limited", error: "Azure Storage is busy; try again later.", suggestion: CHECK_LOGS };
+    case "invalid":
+      return { code: "invalid", error: "Azure Storage refused the request as invalid.", suggestion: CHECK_LOGS };
+    case "forbidden":
+      return { code: "forbidden", error: "Azure Storage refused the request.", suggestion: CHECK_LOGS };
+    default:
+      return { code: "backend", error: "The upload failed.", suggestion: CHECK_LOGS };
+  }
 }
 
 /**

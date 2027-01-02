@@ -70,9 +70,9 @@ function storageAuthWords(
 ): string {
   if (auth === "shared_key") return "ACCOUNT KEY";
   const which = identity === "user-assigned" ? "user-assigned" : "system-assigned";
-  const key = auth === "dual" ? "account key kept to sign links" : "no account key";
+  const linkSigning = auth === "dual" ? "account key kept to sign links" : "no account key";
   const chain = identityOnly === false ? "; DefaultAzureCredential, as NODE_ENV is not production" : "";
-  return `MANAGED IDENTITY (${which}; ${key}${chain})`;
+  return `MANAGED IDENTITY (${which}; ${linkSigning}${chain})`;
 }
 
 /** The customer map's description on the banner: allowlisted words only. */
