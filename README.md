@@ -605,6 +605,8 @@ print(response.json())
 | `blobName` | No | Blob name (defaults to the uploaded filename) |
 | `metadata` | No | JSON string of key-value metadata |
 
+**When an upload fails** after the form is read, the answer is HTTP 500 (or 504 for a timeout) with the structured error's `code` (see [Error Codes](#error-codes)) and a fixed sentence for it, for example `{"code": "not_found", "error": "The container does not exist.", "suggestion": "..."}`. Azure's own message is never sent (it carries its request id and time); the log records the cause by its codes. A form that cannot be parsed answers HTTP 400 with `{"code": "invalid", "error": "The multipart form could not be parsed."}`.
+
 **Streaming:** The `/upload` endpoint streams files directly to Azure Blob Storage without buffering the entire file in memory or on disk. This keeps server memory bounded even for multi-GB uploads. Oversized files (exceeding `MAX_UPLOAD_BYTES`, default 5 GiB) are rejected with HTTP 413 and a structured JSON body containing `code: "too_large"` and `maxBytes`.
 
 **Limits:** Default 5 GiB per upload (configurable via `MAX_UPLOAD_BYTES`). For larger files, use Option 3 below.
@@ -771,7 +773,7 @@ A role can take a few minutes to apply after it is granted. Grant the roles befo
 
 **Signed links.** In v1.8.0 a signed link (`blob-get-sas-url`, `blob-read` with `returnUrl`, `blob-get-container-sas`, `util-refresh-blob-sas`, `util-refresh-container-sas`, and the direct upload link a too-large `/upload` is given) is still signed with the account key. Without the key, those tools answer a structured error (`backend`, `status: null`) and every other tool works; the too-large upload's answer carries no link.
 
-**When the identity cannot get a token** (no identity, or the token endpoint failed), a tool answers `backend` with the error's name alone (for example `CredentialUnavailableError`), and the log carries the same name: never the error's message, which can name the identity and the token endpoint.
+**When the identity cannot get a token** (no identity, or the token endpoint failed), a tool answers `backend` with the error's kind alone (for example `CredentialUnavailableError`), a resource read and `/upload` answer the same sentence, and the log carries the same kind: never the error's message, which can name the identity and the token endpoint. The startup banner says `DefaultAzureCredential, as NODE_ENV is not production` when the developer credential chain is in use.
 
 **Unchanged with `AZURE_USE_MANAGED_IDENTITY=false`** (the default): every client signs with the account key, as in v1.7.0. A customer's own account (see [Serving several customers](#serving-several-customers-customer-map)) is still reached with that customer's own key.
 

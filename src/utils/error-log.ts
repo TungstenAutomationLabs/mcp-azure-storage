@@ -10,7 +10,7 @@
  * @module utils/error-log
  */
 
-import { isIdentityError, isRestError, mapRestError } from "./errors.js";
+import { identityErrorKind, isRestError, mapRestError } from "./errors.js";
 import { boundedCode } from "./error-telemetry.js";
 
 /**
@@ -19,12 +19,13 @@ import { boundedCode } from "./error-telemetry.js";
  * @param err - The caught error (any type).
  * @returns `{ errorCode, azureCode?, status? }` for an Azure error,
  *   `{ errorCode, identityError }` for a managed identity that could not get a
- *   token (by the error's name, never its message, which can name the
+ *   token (by its kind, a literal, never its message, which can name the
  *   identity), else `{ error: <message> }`.
  */
 export function errorLogAttributes(err: unknown): Record<string, string | number> {
-  if (isIdentityError(err)) {
-    return { errorCode: "backend", identityError: err.name };
+  const identityKind = identityErrorKind(err);
+  if (identityKind) {
+    return { errorCode: "backend", identityError: identityKind };
   }
   if (isRestError(err)) {
     const structured = mapRestError(err);

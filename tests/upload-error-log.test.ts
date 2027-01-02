@@ -1,6 +1,7 @@
 /**
  * POST /upload logs an Azure error by its codes and status, never by Azure's
- * own message (its request id and time); the client's answer is unchanged.
+ * own message (its request id and time), and answers the client by the
+ * structured code and a fixed sentence for it.
  */
 
 import express from "express";
@@ -80,7 +81,7 @@ describe("POST /upload with an Azure error", () => {
     }
   });
 
-  it("answers the client with the message as before", async () => {
+  it("answers the client by the structured code and a fixed sentence, never Azure's message", async () => {
     const res = await supertest(createApp())
       .post("/upload")
       .field("containerName", "kd-missing")
@@ -88,6 +89,30 @@ describe("POST /upload with an Azure error", () => {
       .attach("file", Buffer.from("hi"), "a.txt");
 
     expect(res.status).toBe(500);
-    expect(res.body.error).toBe(AZURE_MESSAGE);
+    expect(res.body.code).toBe("not_found");
+    expect(res.body.error).toBe("The container does not exist.");
+    expect(JSON.stringify(res.body)).not.toContain(REQUEST_ID);
+  });
+
+  it("answers a managed identity that could not get a token by its kind alone", async () => {
+    const err = new Error("ManagedIdentityCredential: synthetic failure for client 00000000-0000-0000-0000-00000000c1d0");
+    err.name = "CredentialUnavailableError";
+    mockUploadStream.mockRejectedValue(err);
+    const res = await supertest(createApp())
+      .post("/upload")
+      .field("containerName", "docs")
+      .field("blobName", "a.txt")
+      .attach("file", Buffer.from("hi"), "a.txt");
+
+    expect(res.status).toBe(500);
+    expect(res.body).toMatchObject({
+      code: "backend",
+      error: "The server's managed identity could not get a token for Azure Storage (CredentialUnavailableError).",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("00000000");
+    for (const [, attributes] of mockLogError.mock.calls) {
+      expect(attributes).toMatchObject({ errorCode: "backend", identityError: "CredentialUnavailableError" });
+      expect(JSON.stringify(attributes)).not.toContain("00000000");
+    }
   });
 });

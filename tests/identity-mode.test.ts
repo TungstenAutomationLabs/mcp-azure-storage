@@ -100,6 +100,12 @@ vi.mock("@azure/storage-blob", async (importOriginal) => {
     ...real,
     StorageSharedKeyCredential: vi.fn(rec.keyCredential("blob", real.StorageSharedKeyCredential)),
     BlobServiceClient: vi.fn(rec.recorder("blob", (credential) => ({
+      listContainers: () => ({
+        async *[Symbol.asyncIterator]() {
+          await rec.signIn(credential);
+          yield { name: "docs" };
+        },
+      }),
       getContainerClient: () => rec.fake({
         exists: async () => { await rec.signIn(credential); return true; },
         getBlockBlobClient: () => rec.fake({
@@ -317,6 +323,38 @@ describe("managed identity with no account key", () => {
     const result = await callTool("blob-read", { containerName: "docs", blobName: "a.txt", returnUrl: true });
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text).error.code).toBe("backend");
+  });
+
+  describe("when the identity cannot get a token", () => {
+    const CLIENT_ID = "00000000-0000-0000-0000-00000000c1d0";
+    function refusal(): Error {
+      const err = new Error(`ManagedIdentityCredential: synthetic failure for client ${CLIENT_ID} at http://169.254.169.254`);
+      err.name = "CredentialUnavailableError";
+      return err;
+    }
+    const SAFE = "The server's managed identity could not get a token for Azure Storage (CredentialUnavailableError).";
+
+    it("a tool answers backend with the error's kind alone", async () => {
+      rec.identity.getToken.mockRejectedValueOnce(refusal());
+      const result = await callTool("blob-container-exists", { containerName: "docs" });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toEqual({ code: "backend", status: null, message: SAFE, retryable: false });
+      expect(result.content[0].text).not.toContain(CLIENT_ID);
+    });
+
+    it("a resource read answers the same caller-safe message, never the error's own", async () => {
+      rec.identity.getToken.mockRejectedValueOnce(refusal());
+      const res = await mcp({ method: "resources/read", params: { uri: "azure-blob:///containers" } });
+      const rpc = extractJsonRpcResponse(res);
+      expect(rpc.error.message).toContain(SAFE);
+      expect(JSON.stringify(rpc)).not.toContain(CLIENT_ID);
+      expect(JSON.stringify(rpc)).not.toContain("169.254");
+    });
+
+    it("the next request signs in and is served", async () => {
+      const res = await mcp({ method: "resources/read", params: { uri: "azure-blob:///containers" } });
+      expect(JSON.parse(extractJsonRpcResponse(res).result.contents[0].text)).toEqual([{ name: "docs", index: 1 }]);
+    });
   });
 
   it("store-info reports managed identity", async () => {

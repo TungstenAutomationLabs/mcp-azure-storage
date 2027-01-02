@@ -457,6 +457,7 @@ function printStartupBanner(): void {
     customerMapSigned: customerSettings ? signatureRequiredBy(customerSettings) : undefined,
     storageAuth: storageAuthMode(getStorageConfig()),
     storageIdentity: identitySettingsFromEnv().clientId ? "user-assigned" : "system-assigned",
+    storageIdentityOnly: identitySettingsFromEnv().production,
   });
   for (const line of lines) {
     console.log(line);

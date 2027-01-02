@@ -98,6 +98,15 @@ describe("buildStartupBanner with the storage sign-in", () => {
     const dual = buildStartupBanner({ ...base, storageAuth: "dual", storageIdentity: "system-assigned" }).join("\n");
     expect(dual).toContain("Storage auth : MANAGED IDENTITY (system-assigned; account key kept to sign links)");
   });
+
+  it("says when the credential is DefaultAzureCredential, as NODE_ENV is not production", () => {
+    const text = buildStartupBanner({
+      ...base, storageAuth: "managed_identity", storageIdentity: "user-assigned", storageIdentityOnly: false,
+    }).join("\n");
+    expect(text).toContain(
+      "Storage auth : MANAGED IDENTITY (user-assigned; no account key; DefaultAzureCredential, as NODE_ENV is not production)",
+    );
+  });
 });
 
 describe("buildStartupBanner with a customer map", () => {
