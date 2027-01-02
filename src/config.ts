@@ -21,9 +21,14 @@
  * When managed identity is enabled:
  *  - Data operations (read, write, list, delete) use the identity, whether or
  *    not `AZURE_STORAGE_ACCOUNT_KEY` is also set.
- *  - Signed links (SAS) are signed with `AZURE_STORAGE_ACCOUNT_KEY`, when it
- *    is set. Without it, a tool that signs a link answers a structured error
- *    and every other tool is unaffected.
+ *  - Signed links (SAS) are signed as `SAS_SIGNING` says
+ *    (utils/sas-signing-settings): with `auto` (the default), with the key
+ *    when it is set, else with a user delegation key fetched with the
+ *    identity (utils/user-delegation); with `user-delegation`, always with a
+ *    user delegation key, never the key. A user delegation key needs
+ *    `Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action`,
+ *    which Storage Blob Data Contributor includes, and a link it signs grants
+ *    no more than the identity's own role allows.
  *
  * Required environment variables:
  *  - `AZURE_STORAGE_ACCOUNT_NAME` — the storage account name (e.g. "mystorageaccount")
@@ -36,6 +41,9 @@
  *  - `SAS_DEFAULT_PERMISSIONS`    — default SAS permission string (default: "rl")
  *  - `SAS_MAX_EXPIRY_MINUTES`     — ceiling for SAS token lifetime in minutes (default: 1440 = 24h)
  *  - `SAS_PROTOCOL`               — SAS protocol: "https" (default) or "https,http" (for Azurite)
+ *  - `SAS_SIGNING`                -- auto (default), user-delegation or account-key
+ *  - `USER_DELEGATION_KEY_REFRESH_SECONDS` -- how long one user delegation key is used (default: 300)
+ *  - `UPLOAD_LINK_EXPIRY_MINUTES` -- life of a too-large upload's direct link (default: 60)
  *  - `AZURE_BLOB_SERVICE_URL`     — override Blob service URL (for Azurite or emulator)
  *  - `AZURE_QUEUE_SERVICE_URL`    — override Queue service URL (for Azurite or emulator)
  *  - `AZURE_TABLE_SERVICE_URL`    — override Table service URL (for Azurite or emulator)
@@ -53,6 +61,11 @@ import {
 import type { TokenCredential } from "@azure/identity";
 import { describeEndpoint } from "./utils/safe-url.js";
 import { storageIdentityCredential } from "./utils/identity-credential.js";
+import {
+  readSasSigningSettings,
+  type SasSigningMode,
+  type SasSigningSetting,
+} from "./utils/sas-signing-settings.js";
 
 /** Allowed SAS protocol values (normalised to lowercase). */
 export type SasProtocolValue = "https" | "https,http";
@@ -76,6 +89,12 @@ export interface StorageConfig {
   sasMaxExpiryMinutes: number;
   /** SAS protocol selection: "https" or "https,http" (from env or "https"). */
   sasProtocol: SasProtocolValue;
+  /** How links are signed (`SAS_SIGNING`; see {@link sasSigningMode}). */
+  sasSigning: SasSigningSetting;
+  /** How long one user delegation key is used (`USER_DELEGATION_KEY_REFRESH_SECONDS`). */
+  userDelegationKeyRefreshSeconds: number;
+  /** Life of a too-large upload's direct link, before the SAS ceiling (`UPLOAD_LINK_EXPIRY_MINUTES`). */
+  uploadLinkExpiryMinutes: number;
   /**
    * Optional endpoint URL overrides for local emulators (Azurite).
    * When set, SDK clients use these URLs instead of constructing from accountName.
@@ -137,6 +156,12 @@ export function getStorageConfig(): StorageConfig {
       ? "https,http"
       : "https";
 
+  const signing = readSasSigningSettings(process.env, {
+    useManagedIdentity,
+    hasAccountKey: accountKey.length > 0,
+    sasMaxExpiryMinutes,
+  });
+
   _config = {
     accountName,
     accountKey,
@@ -145,6 +170,9 @@ export function getStorageConfig(): StorageConfig {
     sasDefaultPermissions: process.env.SAS_DEFAULT_PERMISSIONS || "rl",
     sasMaxExpiryMinutes,
     sasProtocol,
+    sasSigning: signing.sasSigning,
+    userDelegationKeyRefreshSeconds: signing.userDelegationKeyRefreshSeconds,
+    uploadLinkExpiryMinutes: signing.uploadLinkExpiryMinutes,
     blobServiceUrl: process.env.AZURE_BLOB_SERVICE_URL || undefined,
     queueServiceUrl: process.env.AZURE_QUEUE_SERVICE_URL || undefined,
     tableServiceUrl: process.env.AZURE_TABLE_SERVICE_URL || undefined,
@@ -186,7 +214,8 @@ export function getStorageConfig(): StorageConfig {
  * settings are taken from `base`; the account, its key and its endpoints are
  * the customer's alone. The server's endpoint overrides (AZURE_*_SERVICE_URL)
  * name the server's own account, so they are never carried over, and a
- * customer's account is always reached with its own shared key.
+ * customer's account is always reached, and its links signed, with its own
+ * shared key, whatever `SAS_SIGNING` says for the server's own account.
  *
  * @param base        - The server's own configuration (for the SAS settings).
  * @param accountName - The customer's storage account name.
@@ -206,6 +235,9 @@ export function customerStorageConfig(
     sasDefaultPermissions: base.sasDefaultPermissions,
     sasMaxExpiryMinutes: base.sasMaxExpiryMinutes,
     sasProtocol: base.sasProtocol,
+    sasSigning: "account-key",
+    userDelegationKeyRefreshSeconds: base.userDelegationKeyRefreshSeconds,
+    uploadLinkExpiryMinutes: base.uploadLinkExpiryMinutes,
   });
 }
 
@@ -242,6 +274,20 @@ export function hasSharedKey(config: StorageConfig): boolean {
   return config.accountKey.length > 0;
 }
 
+/**
+ * How `config`'s links are signed: `user-delegation` with
+ * `SAS_SIGNING=user-delegation`, or with `auto` when the account has no key
+ * and the server signs in with its managed identity; otherwise
+ * `account-key`. Never falls back from one to the other at run time.
+ *
+ * @param config - The account's configuration (the request's account).
+ */
+export function sasSigningMode(config: StorageConfig): SasSigningMode {
+  if (config.sasSigning === "user-delegation") return "user-delegation";
+  if (config.sasSigning === "account-key") return "account-key";
+  return !hasSharedKey(config) && config.useManagedIdentity ? "user-delegation" : "account-key";
+}
+
 /** How an account is signed in to: its key, its managed identity, or the identity with the key for links. */
 export type StorageAuthMode = "managed_identity" | "shared_key" | "dual";
 
@@ -267,8 +313,7 @@ export function storageAuthMode(config: StorageConfig): StorageAuthMode {
 export function getSharedKeyCredential(config: StorageConfig): StorageSharedKeyCredential {
   if (!config.accountKey) {
     throw new Error(
-      "Signed links need the storage account key, and this server signs in with its managed identity " +
-      "alone. Set AZURE_STORAGE_ACCOUNT_KEY as well to sign links."
+      "Signed links need the storage account key with SAS_SIGNING=account-key, and none is set."
     );
   }
   return new StorageSharedKeyCredential(config.accountName, config.accountKey);

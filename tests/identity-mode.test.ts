@@ -100,6 +100,18 @@ vi.mock("@azure/storage-blob", async (importOriginal) => {
     ...real,
     StorageSharedKeyCredential: vi.fn(rec.keyCredential("blob", real.StorageSharedKeyCredential)),
     BlobServiceClient: vi.fn(rec.recorder("blob", (credential) => ({
+      getUserDelegationKey: async (startsOn: Date, expiresOn: Date) => {
+        await rec.signIn(credential);
+        return {
+          signedObjectId: "11111111-1111-1111-1111-111111111111",
+          signedTenantId: "22222222-2222-2222-2222-222222222222",
+          signedStartsOn: startsOn,
+          signedExpiresOn: expiresOn,
+          signedService: "b",
+          signedVersion: "2025-11-05",
+          value: Buffer.from("synthetic user delegation key value").toString("base64"),
+        };
+      },
       listContainers: () => ({
         async *[Symbol.asyncIterator]() {
           await rec.signIn(credential);
@@ -165,7 +177,7 @@ import { extractJsonRpcResponse } from "./helpers/mcp-test-harness.js";
 
 const SERVER_KEY = process.env.MCP_API_KEY as string;
 
-/** The tools that sign a link, and so need the account key until links are signed another way. */
+/** The tools that sign a link: with no key, signed with a user delegation key (SAS_SIGNING=auto). */
 const SIGNING_TOOLS = ["blob-get-sas-url", "blob-get-container-sas", "util-refresh-blob-sas", "util-refresh-container-sas"];
 
 const RESOURCES = [
@@ -305,24 +317,24 @@ describe("managed identity with no account key", () => {
     expectIdentityOnly();
   });
 
-  it.each(SIGNING_TOOLS)("%s answers a structured error without a key; the next call is served", async (tool) => {
-    const args = tool.includes("container") ? { containerName: "docs" } : { containerName: "docs", blobName: "a.txt" };
+  it.each(SIGNING_TOOLS)("%s signs with a user delegation key, fetched with the identity, and no key", async (tool) => {
+    const args = tool.includes("container")
+      ? { containerName: "docs", expiryHours: 1 }
+      : { containerName: "docs", blobName: "a.txt", expiryHours: 1 };
     const result = await callTool(tool, args);
-    expect(result.isError).toBe(true);
-    const error = JSON.parse(result.content[0].text).error;
-    expect(error.code).toBe("backend");
-    expect(error.status).toBeNull();
-    expect(error.message).toMatch(/Signed links need the storage account key/);
+    expect(result.isError, result.content[0].text).toBeFalsy();
+    const data = JSON.parse(result.content[0].text);
+    const sas = new URLSearchParams(data.sasToken);
+    expect(sas.get("skoid")).toBe("11111111-1111-1111-1111-111111111111");
+    expect(sas.get("sig")).toBeTruthy();
     expect(rec.keyCredentials).toEqual([]);
-
-    const next = await callTool("blob-container-exists", { containerName: "docs" });
-    expect(next.isError).toBeFalsy();
   });
 
-  it("blob-read with returnUrl answers the same structured error", async () => {
-    const result = await callTool("blob-read", { containerName: "docs", blobName: "a.txt", returnUrl: true });
-    expect(result.isError).toBe(true);
-    expect(JSON.parse(result.content[0].text).error.code).toBe("backend");
+  it("blob-read with returnUrl signs the same way", async () => {
+    const result = await callTool("blob-read", { containerName: "docs", blobName: "a.txt", returnUrl: true, sasExpiryHours: 1 });
+    expect(result.isError, result.content[0].text).toBeFalsy();
+    expect(new URL(JSON.parse(result.content[0].text).url).searchParams.get("skoid")).toBeTruthy();
+    expect(rec.keyCredentials).toEqual([]);
   });
 
   describe("when the identity cannot get a token", () => {

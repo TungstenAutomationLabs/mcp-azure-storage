@@ -22,24 +22,17 @@ import { z } from "zod";
 import { formatSchema, formatResponse } from "../utils/format.js";
 import {
   BlobServiceClient,
-  StorageSharedKeyCredential,
-  ContainerSASPermissions,
-  generateBlobSASQueryParameters,
   BlobSASPermissions,
-  SASProtocol,
 } from "@azure/storage-blob";
 import {
   type StorageConfig,
   getCredential,
   getServiceUrl,
-  getSharedKeyCredential,
   resolveSasExpiry,
-  getSasProtocol,
   validateBlobPermissions,
   validateContainerPermissions,
-  getBlobServiceBaseUrl,
 } from "../config.js";
-import { buildContentDisposition } from "../utils/content-disposition.js";
+import { signBlobLink, signContainerSas } from "../utils/sas-signing.js";
 
 /**
  * Register all 14 Blob Storage tools on the given MCP server.
@@ -386,32 +379,16 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       const containerClient = client.getContainerClient(containerName);
 
       if (returnUrl) {
-        // Return a SAS URL for direct access (requires shared key)
+        // Return a signed read link for direct access (utils/sas-signing: the
+        // key or a user delegation key, as SAS_SIGNING says)
         const { expiresOn } = resolveSasExpiry(config, undefined, sasExpiryHours);
-        const credential = getSharedKeyCredential(config);
-        const protocol = getSasProtocol(config);
-
-        // Build optional Content-Disposition override for the SAS rscd parameter
-        const sasValues: Record<string, unknown> = {
+        const { url } = await signBlobLink(config, {
           containerName,
           blobName,
           permissions: BlobSASPermissions.parse("r"),
-          startsOn: new Date(),
           expiresOn,
-          protocol,
-        };
-        if (contentDisposition === "attachment") {
-          sasValues.contentDisposition = buildContentDisposition(blobName);
-        } else if (contentDisposition === "inline") {
-          sasValues.contentDisposition = "inline";
-        }
-
-        const sasToken = generateBlobSASQueryParameters(
-          sasValues as any,
-          credential
-        ).toString();
-        const baseUrl = getBlobServiceBaseUrl(config);
-        const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
+          contentDisposition,
+        });
         return formatResponse({ url, expiresInHours: sasExpiryHours }, format, "Blob SAS URL");
       }
 
@@ -690,31 +667,14 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol(config);
-
-      // Build optional Content-Disposition override for the SAS rscd parameter
-      const sasValues: Record<string, unknown> = {
+      // Signed with the key or a user delegation key, as SAS_SIGNING says (utils/sas-signing)
+      const { url, sasToken } = await signBlobLink(config, {
         containerName,
         blobName,
         permissions: parsedPermissions,
-        startsOn: new Date(),
         expiresOn,
-        protocol,
-      };
-      if (contentDisposition === "attachment") {
-        sasValues.contentDisposition = buildContentDisposition(blobName);
-      } else if (contentDisposition === "inline") {
-        sasValues.contentDisposition = "inline";
-      }
-
-      const sasToken = generateBlobSASQueryParameters(
-        sasValues as any,
-        credential
-      ).toString();
-
-      const baseUrl = getBlobServiceBaseUrl(config);
-      const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
+        contentDisposition,
+      });
       return formatResponse({ url, sasToken, expiresOn: expiresOn.toISOString() }, format, "Blob SAS URL");
     }
   );
@@ -742,21 +702,12 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol(config);
-      const sasToken = generateBlobSASQueryParameters(
-        {
-          containerName,
-          permissions: parsedPermissions,
-          startsOn: new Date(),
-          expiresOn,
-          protocol,
-        },
-        credential
-      ).toString();
-
-      const baseUrl = getBlobServiceBaseUrl(config);
-      const connectionString = `DefaultEndpointsProtocol=https;BlobEndpoint=${baseUrl};SharedAccessSignature=${sasToken}`;
+      // Signed with the key or a user delegation key, as SAS_SIGNING says (utils/sas-signing)
+      const { sasToken, connectionString } = await signContainerSas(config, {
+        containerName,
+        permissions: parsedPermissions,
+        expiresOn,
+      });
 
       return formatResponse({
         sasToken,

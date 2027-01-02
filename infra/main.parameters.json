@@ -17,6 +17,9 @@
     "existingStorageAccountKey": {
       "value": "${AZURE_STORAGE_ACCOUNT_KEY}"
     },
+    "useManagedIdentity": {
+      "value": "${AZURE_USE_MANAGED_IDENTITY=false}"
+    },
     "lifecyclePolicyMode": {
       "value": "${LIFECYCLE_POLICY_MODE=none}"
     },
