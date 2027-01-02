@@ -46,24 +46,23 @@ import { buildContentDisposition } from "../utils/content-disposition.js";
  *
  * Uses a lazy singleton BlobServiceClient that reuses the internal HTTP
  * connection pool across all tool invocations for better performance.
- * The client is created on first tool invocation (not at registration time)
- * because credential creation may be async in managed identity mode.
+ * The client is created on first tool invocation (not at registration time),
+ * so a request that calls no blob tool builds no blob client.
  *
  * @param server - The MCP server to register on.
  * @param config - The request's storage account: every call, credential and
  *   signed link of these tools is made for this account alone.
  */
 export function registerBlobTools(server: McpServer, config: StorageConfig): void {
-  // Lazy singleton — created on first tool invocation, then reused.
-  // Async because getCredential() dynamically imports @azure/identity
-  // in managed identity mode.
+  // Lazy singleton: created on first tool invocation, then reused. Its
+  // credential is the server's one managed identity credential with
+  // AZURE_USE_MANAGED_IDENTITY=true, else the account's key.
   let _blobServiceClient: BlobServiceClient | null = null;
 
   async function getBlobServiceClient(): Promise<BlobServiceClient> {
     if (_blobServiceClient) return _blobServiceClient;
 
-    const credential = await getCredential(config);
-    _blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), credential);
+    _blobServiceClient = new BlobServiceClient(getServiceUrl(config, "blob"), getCredential(config));
     return _blobServiceClient;
   }
 
@@ -518,7 +517,7 @@ export function registerBlobTools(server: McpServer, config: StorageConfig): voi
       const blobServiceClient = await getBlobServiceClient();
       const containerClient = blobServiceClient.getContainerClient(containerName);
       const batchClient = blobServiceClient.getBlobBatchClient();
-      const credential = await getCredential(config);
+      const credential = getCredential(config);
 
       // Build full blob URLs for the batch API
       const blobUrls = blobNames.map(

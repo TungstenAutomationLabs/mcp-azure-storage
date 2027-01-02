@@ -21,12 +21,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { formatSchema, formatResponse } from "../utils/format.js";
-import {
-  TableServiceClient,
-  TableClient,
-  AzureNamedKeyCredential,
-} from "@azure/data-tables";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import type { TableClient } from "@azure/data-tables";
+import type { StorageConfig } from "../config.js";
+import { createTableClients } from "../utils/table-clients.js";
 
 /**
  * Register all 5 Table Storage tools on the given MCP server.
@@ -39,20 +36,11 @@ import { type StorageConfig, getServiceUrl } from "../config.js";
  *   is made for this account alone.
  */
 export function registerTableTools(server: McpServer, config: StorageConfig): void {
-  // Singleton credential + service client — shared across all table management calls.
-  const credential = new AzureNamedKeyCredential(
-    config.accountName,
-    config.accountKey
-  );
-  const tableServiceUrl = getServiceUrl(config, "table");
-  const isInsecure = tableServiceUrl.startsWith("http://");
-  const clientOptions = isInsecure ? { allowInsecureConnection: true } : {};
-  const tableServiceClient = new TableServiceClient(tableServiceUrl, credential, clientOptions);
-
-  // Per-table clients are cached in a Map. Unlike the service client,
-  // TableClient is scoped to a single table, so we create one per table
-  // name and reuse it for all entity operations on that table.
-  const tableClientCache = new Map<string, TableClient>();
+  // Singleton service client and per-table clients, shared across all table
+  // calls: the managed identity with AZURE_USE_MANAGED_IDENTITY=true, else
+  // the account's named key.
+  const clients = createTableClients(config);
+  const tableServiceClient = clients.service;
 
   /**
    * Get or create a cached TableClient for the given table name.
@@ -61,17 +49,7 @@ export function registerTableTools(server: McpServer, config: StorageConfig): vo
    * @returns A reusable TableClient instance.
    */
   function getTableClient(tableName: string): TableClient {
-    let client = tableClientCache.get(tableName);
-    if (!client) {
-      // Evict oldest entry if cache is full (simple FIFO eviction)
-      if (tableClientCache.size >= 100) {
-        const oldestKey = tableClientCache.keys().next().value;
-        if (oldestKey) tableClientCache.delete(oldestKey);
-      }
-      client = new TableClient(tableServiceUrl, tableName, credential, clientOptions);
-      tableClientCache.set(tableName, client);
-    }
-    return client;
+    return clients.table(tableName);
   }
 
   // ── TABLE MANAGEMENT ─────────────────────────────────────────────────────

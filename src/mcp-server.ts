@@ -13,7 +13,7 @@
 import type { Request, Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { wrapToolErrorHandler } from "./utils/errors.js";
+import { wrapResourceErrorHandler, wrapToolErrorHandler } from "./utils/errors.js";
 import { registerBlobTools } from "./tools/blob-tools.js";
 import { registerTableTools } from "./tools/table-tools.js";
 import { registerQueueTools } from "./tools/queue-tools.js";
@@ -72,6 +72,9 @@ export function createMcpServer(account: RequestAccount, options: McpServerOptio
   // payload and re-throws, so the MCP SDK returns isError: true with the
   // JSON string as the text content. Must be called before tool registration.
   wrapToolErrorHandler(server);
+  // A failed resource read answers a caller-safe message, never the thrown
+  // error's own (an identity error's can name the identity).
+  wrapResourceErrorHandler(server);
 
   // -- Disabled-tool gating layer ---------------------------------------------
   // If DISABLED_TOOLS is configured, wrap server.tool() a second time

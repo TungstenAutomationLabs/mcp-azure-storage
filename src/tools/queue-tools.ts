@@ -29,7 +29,7 @@ import {
   QueueServiceClient,
   StorageSharedKeyCredential,
 } from "@azure/storage-queue";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import { type StorageConfig, accountCredential, getServiceUrl } from "../config.js";
 
 /** Azure Queue message body limit: 64 KiB. */
 const MAX_MESSAGE_BYTES = 65_536;
@@ -80,10 +80,8 @@ function tooLargeError(message: string, maxBytes: number): Error {
  */
 export function registerQueueTools(server: McpServer, config: StorageConfig): void {
   // Singleton client — shared across all queue tool calls for connection reuse.
-  const credential = new StorageSharedKeyCredential(
-    config.accountName,
-    config.accountKey
-  );
+  // The managed identity with AZURE_USE_MANAGED_IDENTITY=true, else the key.
+  const credential = accountCredential(config, (name, key) => new StorageSharedKeyCredential(name, key));
   const queueServiceClient = new QueueServiceClient(getServiceUrl(config, "queue"), credential);
 
   // ── QUEUE MANAGEMENT ─────────────────────────────────────────────────────

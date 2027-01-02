@@ -28,6 +28,19 @@ describe("errorLogAttributes", () => {
     expect(errorLogAttributes(err)).toEqual({ errorCode: "backend", azureCode: "REQUEST_SEND_ERROR" });
   });
 
+  it("logs a managed identity that could not get a token by the error's name, never its message", () => {
+    const err = new Error(
+      "ManagedIdentityCredential: synthetic failure for client 00000000-0000-0000-0000-00000000c1d0 at http://169.254.169.254",
+    );
+    err.name = "CredentialUnavailableError";
+
+    const attributes = errorLogAttributes(err);
+
+    expect(attributes).toEqual({ errorCode: "backend", identityError: "CredentialUnavailableError" });
+    expect(JSON.stringify(attributes)).not.toContain("00000000");
+    expect(JSON.stringify(attributes)).not.toContain("169.254");
+  });
+
   it("logs any other error by its message, as before", () => {
     expect(errorLogAttributes(new Error("Unexpected end of form"))).toEqual({ error: "Unexpected end of form" });
     expect(errorLogAttributes("socket hang up")).toEqual({ error: "socket hang up" });

@@ -14,7 +14,7 @@
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { QueueServiceClient, StorageSharedKeyCredential } from "@azure/storage-queue";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import { type StorageConfig, accountCredential, getServiceUrl } from "../config.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -27,7 +27,7 @@ const MAX_LIST_ITEMS = 500;
  *   this account alone.
  */
 export function registerQueueResources(server: McpServer, config: StorageConfig): void {
-  const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
+  const credential = accountCredential(config, (name, key) => new StorageSharedKeyCredential(name, key));
   const queueServiceClient = new QueueServiceClient(getServiceUrl(config, "queue"), credential);
 
   // ── 1. List Queues (static resource) ───────────────────────

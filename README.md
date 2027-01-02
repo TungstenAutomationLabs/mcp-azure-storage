@@ -109,7 +109,9 @@ mcp-azure-storage/
 │   │   ├── errors.ts              # Structured error mapping + server.tool() wrapper
 │   │   ├── error-log.ts           # Log attributes for a failure: an Azure error by its codes and status
 │   │   ├── error-telemetry.ts     # A missing blob counted as an answer; any other failure a fault, by its codes
+│   │   ├── fileshare-client.ts    # The file share client for an account: identity (backup intent) or key
 │   │   ├── format.ts              # Response formatting (JSON/HTML/MD) utility
+│   │   ├── identity-credential.ts # The server's one managed identity credential, made once a process
 │   │   ├── log-redaction.ts       # Credential/secret redaction for log attributes and messages
 │   │   ├── metrics.ts             # OTel counters (requests, errors, stale sessions, starts, not-found answers)
 │   │   ├── otel-logger.ts         # Structured logger with dual console + OTel log record output
@@ -117,6 +119,7 @@ mcp-azure-storage/
 │   │   ├── rate-limit-key.ts      # API-key-aware rate limit identity builder
 │   │   ├── safe-url.ts            # Strip secrets from URLs for safe display
 │   │   ├── startup-banner.ts      # Server startup banner (state words only, no secrets)
+│   │   ├── table-clients.ts       # The table clients for an account: identity or named key
 │   │   └── tls.ts                 # TLS certificate loading, validation, hot-reload watcher
 │   ├── types/
 │   │   └── busboy.d.ts            # Type declarations for busboy streaming parser
@@ -141,6 +144,7 @@ mcp-azure-storage/
 ├── tests/
 │   ├── setup.ts                   # Test env bootstrap (dummy credentials)
 │   ├── config.test.ts             # Config module tests
+│   ├── identity-mode.test.ts      # Managed identity with no key: every tool, resource and upload, one credential
 │   ├── instrumentation.test.ts    # OTel instrumentation bootstrap tests
 │   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
 │   ├── server-customer-map.test.ts # Real server with a customer map (start-up, refusals, no secrets in output)
@@ -194,6 +198,7 @@ mcp-azure-storage/
 │   │   ├── error-log.test.ts           # Azure errors logged by their codes and status
 │   │   ├── error-telemetry.test.ts     # Answers and faults on the tool span, bounded values only
 │   │   ├── format.test.ts              # JSON/HTML/MD formatting
+│   │   ├── identity-credential.test.ts # The one managed identity credential: which credential, made once
 │   │   ├── log-redaction.test.ts       # Credential redaction in log attributes/messages
 │   │   ├── metrics.test.ts             # OTel counter utilities and tool-name sanitisation
 │   │   ├── otel-logger.test.ts         # OTel logger dual-output tests
@@ -600,6 +605,8 @@ print(response.json())
 | `blobName` | No | Blob name (defaults to the uploaded filename) |
 | `metadata` | No | JSON string of key-value metadata |
 
+**When an upload fails** after the form is read, the answer is HTTP 500 (or 504 for a timeout) with the structured error's `code` (see [Error Codes](#error-codes)) and a fixed sentence for it, for example `{"code": "not_found", "error": "The container does not exist.", "suggestion": "..."}`. Azure's own message is never sent (it carries its request id and time); the log records the cause by its codes. A form that cannot be parsed answers HTTP 400 with `{"code": "invalid", "error": "The multipart form could not be parsed."}`.
+
 **Streaming:** The `/upload` endpoint streams files directly to Azure Blob Storage without buffering the entire file in memory or on disk. This keeps server memory bounded even for multi-GB uploads. Oversized files (exceeding `MAX_UPLOAD_BYTES`, default 5 GiB) are rejected with HTTP 413 and a structured JSON body containing `code: "too_large"` and `maxBytes`.
 
 **Limits:** Default 5 GiB per upload (configurable via `MAX_UPLOAD_BYTES`). For larger files, use Option 3 below.
@@ -735,6 +742,40 @@ The customer map settings that began with `KD_` (the host application's prefix) 
 | `CUSTOMER_MAP_PUBLIC_KEYS` | `KD_CUSTOMER_MAP_PUBLIC_KEYS` |
 | `CUSTOMER_MAP_CELL_ID` | `KD_CELL_ID` |
 | `CUSTOMER_MAP_MAX_AGE_DAYS` | `KD_CUSTOMER_MAP_MAX_AGE_DAYS` |
+
+---
+
+## Signing in with a managed identity
+
+With `AZURE_USE_MANAGED_IDENTITY=true` the server signs in to its storage account with its managed identity, and `AZURE_STORAGE_ACCOUNT_KEY` may be left unset (v1.8.0 and later). A rotation of the account's keys then changes nothing the server does with data.
+
+| Setting | Value | What it does |
+|---|---|---|
+| `AZURE_USE_MANAGED_IDENTITY` | `true` | Every client signs in with the managed identity. |
+| `AZURE_CLIENT_ID` | the user-assigned identity's client id | Which identity. Unset: the system-assigned identity. Set it whenever the app has only a user-assigned identity, as the template in `infra/` gives it. |
+| `AZURE_STORAGE_ACCOUNT_KEY` | unset, or the key | Not needed to register a tool or to serve a request. When set, it is used only to sign links (SAS). |
+
+**One credential for everything.** Every client the server makes, for blobs, queues, tables and file shares, in the tools, the resources, the `/upload` route and the customer map reader, signs in with one credential made once a process ([`identity-credential.ts`](src/utils/identity-credential.ts)). Each request builds a fresh MCP server, but they all share that credential, which keeps its token until shortly before it expires, so a request asks the token endpoint for nothing new. `@azure/identity` is loaded on the first token request, so a server that signs in with its key never loads it.
+
+- With `NODE_ENV=production` (the image's default) the credential is a `ManagedIdentityCredential` and nothing else: a stray environment credential or a developer's sign-in cannot stand in for the identity.
+- Otherwise (a developer's machine) it is a `DefaultAzureCredential`, so an Azure CLI sign-in works.
+
+**Roles the identity needs**, on the storage account (or narrower, where the service allows it), for the services the server is used for:
+
+| Service | Role | Needed for |
+|---|---|---|
+| Blob | Storage Blob Data Contributor | The blob tools and resources, `/upload`, and the customer map reader (Storage Blob Data Reader on `kd-customer-map` is enough for the reader alone) |
+| Queue | Storage Queue Data Contributor | The queue tools and resources |
+| Table | Storage Table Data Contributor | The table tools and resources |
+| File share | Storage File Data Privileged Contributor | The file share tools and resources. Azure Files takes a token over REST only with the backup intent, which the server sends; share-level operations (listing, creating and deleting shares) are not served over a token, and answer Azure's error |
+
+A role can take a few minutes to apply after it is granted. Grant the roles before the server is switched to the identity. Disable the tools for a service the identity has no role on (`DISABLED_TOOLS`); a call to one answers Azure's refusal (`forbidden`).
+
+**Signed links.** In v1.8.0 a signed link (`blob-get-sas-url`, `blob-read` with `returnUrl`, `blob-get-container-sas`, `util-refresh-blob-sas`, `util-refresh-container-sas`, and the direct upload link a too-large `/upload` is given) is still signed with the account key. Without the key, those tools answer a structured error (`backend`, `status: null`) and every other tool works; the too-large upload's answer carries no link.
+
+**When the identity cannot get a token** (no identity, or the token endpoint failed), a tool answers `backend` with the error's kind alone (for example `CredentialUnavailableError`), a resource read and `/upload` answer the same sentence, and the log carries the same kind: never the error's message, which can name the identity and the token endpoint. The startup banner says `DefaultAzureCredential, as NODE_ENV is not production` when the developer credential chain is in use.
+
+**Unchanged with `AZURE_USE_MANAGED_IDENTITY=false`** (the default): every client signs with the account key, as in v1.7.0. A customer's own account (see [Serving several customers](#serving-several-customers-customer-map)) is still reached with that customer's own key.
 
 ---
 
@@ -1420,7 +1461,7 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `PORT` | No | `3000` | Server listen port |
 | `MCP_API_KEY` | **Yes** | *(none)* | API key for client authentication. Generate 32 random bytes (256 bits), for example `openssl rand -base64 32`. |
 | `AZURE_STORAGE_ACCOUNT_NAME` | **Yes** | *(none)* | Azure Storage account name |
-| `AZURE_STORAGE_ACCOUNT_KEY` | **Yes** | *(none)* | Azure Storage account key |
+| `AZURE_STORAGE_ACCOUNT_KEY` | **Yes**, unless `AZURE_USE_MANAGED_IDENTITY=true` | *(none)* | Azure Storage account key. With managed identity it is used only to sign links (SAS); see [Signing in with a managed identity](#signing-in-with-a-managed-identity). |
 | `CORS_ENABLED` | No | `true` | Enable CORS headers for browser-based clients (MCP Inspector, web chat). Set `false` in production if only non-browser clients connect. |
 | `SAS_EXPIRY_HOURS` | No | `24` | Default SAS token expiry (hours) |
 | `SAS_DEFAULT_PERMISSIONS` | No | `rl` | Default SAS permissions |
@@ -1442,7 +1483,8 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `MAX_JSON_BODY_BYTES` | No | `52428800` | Hard byte limit for JSON request bodies on `/mcp`. Default: 50 MiB. Controls `express.json({ limit })`. Oversized JSON bodies return HTTP 413. |
 | `MAX_QUEUE_VISIBILITY_SECONDS` | No | `3600` | Maximum allowed visibility timeout (lease duration) for `queue-update-message` and `queue-renew-lease`. Default: 3600 (1 hour). Azure Queue Storage supports up to 7 days, but this server-side cap prevents accidentally setting very long leases. |
 | `DISABLED_TOOLS` | No | _(empty)_ | Comma-separated list of tool names to disable at runtime. Disabled tools are **omitted from `tools/list`** and return a structured `"forbidden"` error (code `"forbidden"`, `data.reason: "disabled_tool"`) when invoked via `tools/call`. Values are **case-insensitive** and whitespace is trimmed. Unknown names trigger a startup warning but do not prevent the server from starting. Example: `DISABLED_TOOLS=blob-delete,fileshare-delete-share,table-delete,queue-delete`. |
-| `AZURE_USE_MANAGED_IDENTITY` | No | `false` | Use Azure Managed Identity instead of shared key authentication. |
+| `AZURE_USE_MANAGED_IDENTITY` | No | `false` | `true`: every client (blob, queue, table and file share) signs in with the server's managed identity, with one credential for the process, and no account key is needed to serve a request. See [Signing in with a managed identity](#signing-in-with-a-managed-identity). |
+| `AZURE_CLIENT_ID` | No | *(unset)* | Client id of the server's user-assigned managed identity, for its storage account (with `AZURE_USE_MANAGED_IDENTITY=true`) and for customers' vaults. Unset: the system-assigned identity. |
 
 ### Observability
 
@@ -1483,7 +1525,7 @@ Read only when a map is named: `CUSTOMER_MAP_FILE`, or `CUSTOMER_MAP_SOURCE=set-
 | `CUSTOMER_VAULT_CONCURRENCY` | `4` | How many customers' vaults are read at once, across the whole server. |
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | `storage-account-key` | The secret in each customer's vault holding its storage account key. |
 | `CUSTOMER_API_KEY_MIN_LENGTH` | `32` | The shortest key a customer may present; a customer with a shorter key is refused. This checks length only: issue each customer's key from a cryptographic random source, 32 bytes (256 bits). |
-| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults. Unset: the system-assigned identity. (It is also read by the Azure SDK for the server's own account when `AZURE_USE_MANAGED_IDENTITY=true`, as before.) |
+| `AZURE_CLIENT_ID` | *(unset)* | Client id of the server's user-assigned managed identity, used to read customers' vaults (and for the server's own account with `AZURE_USE_MANAGED_IDENTITY=true`; see the table above). Unset: the system-assigned identity. |
 
 ### Connection Stability (Azure Container Apps)
 
@@ -1513,6 +1555,7 @@ The deployment includes three mechanisms to ensure reliable connections:
 - **Session TTL** -- idle sessions are automatically evicted after 30 minutes
 - **Non-root Docker** -- container runs as unprivileged `appuser`
 - **User-assigned managed identity** -- ACR pull + Storage RBAC with no circular dependency
+- **No key needed to serve** -- with `AZURE_USE_MANAGED_IDENTITY=true` every storage client signs in with one managed identity credential (`ManagedIdentityCredential` alone in production), so a rotation of the account keys does not stop the server; an identity that cannot get a token is answered and logged by the error's name, never its message
 - **Secrets in Bicep** -- storage keys and API keys are injected as Container App secrets via `@secure()` parameters
 - **Connection string handling** -- Application Insights connection string is stored as a Container Apps secret and redacted from script output
 - **`.env` gitignored** -- credentials never enter version control
@@ -1724,6 +1767,7 @@ tests/
 │   ├── server-process.ts          # Child-process server launcher for security tests
 │   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
 ├── config.test.ts                 # getStorageConfig singleton + env vars
+├── identity-mode.test.ts          # Managed identity with no key: every tool, resource and upload, one credential
 ├── instrumentation.test.ts        # OTel instrumentation bootstrap tests
 ├── server-security.test.ts        # CWE-312/798 regression (banner, rate-limit, auth)
 ├── server-customer-map.test.ts    # Real server with a customer map (start-up, refusals, output)
@@ -1757,6 +1801,7 @@ tests/
 │   ├── error-log.test.ts            # Azure errors logged by their codes and status
 │   ├── error-telemetry.test.ts      # Answers and faults on the tool span, bounded values only
 │   ├── format.test.ts               # JSON/HTML/MD formatting
+│   ├── identity-credential.test.ts  # The one managed identity credential: which credential, made once
 │   ├── log-redaction.test.ts        # Credential redaction tests
 │   ├── metrics.test.ts              # OTel counter and tool-name sanitisation tests
 │   ├── otel-logger.test.ts          # OTel logger dual-output tests

@@ -15,8 +15,8 @@
  */
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ShareServiceClient, StorageSharedKeyCredential } from "@azure/storage-file-share";
-import { type StorageConfig, getServiceUrl } from "../config.js";
+import type { StorageConfig } from "../config.js";
+import { createShareServiceClient } from "../utils/fileshare-client.js";
 
 /** Maximum number of items returned by listing resources to prevent oversized responses. */
 const MAX_LIST_ITEMS = 500;
@@ -32,8 +32,8 @@ const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
  *   this account alone.
  */
 export function registerFileShareResources(server: McpServer, config: StorageConfig): void {
-  const credential = new StorageSharedKeyCredential(config.accountName, config.accountKey);
-  const shareServiceClient = new ShareServiceClient(getServiceUrl(config, "file"), credential);
+  // The managed identity with AZURE_USE_MANAGED_IDENTITY=true, else the key.
+  const shareServiceClient = createShareServiceClient(config);
 
   // ── 1. List Shares (static resource) ───────────────────────
   server.resource(

@@ -11,6 +11,8 @@ const ENV_KEYS = [
   "AZURE_STORAGE_ACCOUNT_NAME",
   "AZURE_STORAGE_ACCOUNT_KEY",
   "AZURE_USE_MANAGED_IDENTITY",
+  "AZURE_CLIENT_ID",
+  "NODE_ENV",
   "SAS_EXPIRY_HOURS",
   "SAS_DEFAULT_PERMISSIONS",
   "AZURE_BLOB_SERVICE_URL",
@@ -220,7 +222,7 @@ describe("config", () => {
       _resetConfigForTesting();
 
       expect(() => getSharedKeyCredential(getStorageConfig())).toThrow(
-        "Shared key not available"
+        "Signed links need the storage account key"
       );
     });
   });
@@ -243,28 +245,50 @@ describe("config", () => {
       expect((cred as any).accountName).toBe("myaccount");
     });
 
-    it("returns DefaultAzureCredential in managed-identity mode", async () => {
+    it("returns the process's one managed identity credential in managed-identity mode", async () => {
       process.env.AZURE_STORAGE_ACCOUNT_NAME = "myaccount";
       process.env.AZURE_USE_MANAGED_IDENTITY = "true";
+      process.env.AZURE_CLIENT_ID = "00000000-0000-0000-0000-00000000c1d0";
+      process.env.NODE_ENV = "production";
       delete process.env.AZURE_STORAGE_ACCOUNT_KEY;
 
       // Mock @azure/identity to avoid real credential discovery
-      const mockDefaultAzureCredential = vi.fn().mockImplementation(function() { return {
-        _isMockCredential: true,
-      }; });
+      const getToken = vi.fn(async () => ({ token: "synthetic-token", expiresOnTimestamp: Date.now() + 3_600_000 }));
+      const mockManagedIdentityCredential = vi.fn().mockImplementation(function() { return { getToken }; });
+      const mockDefaultAzureCredential = vi.fn();
       vi.doMock("@azure/identity", () => ({
+        ManagedIdentityCredential: mockManagedIdentityCredential,
         DefaultAzureCredential: mockDefaultAzureCredential,
       }));
 
-      const { _resetConfigForTesting, getCredential, getStorageConfig } = await import(
+      const { _resetConfigForTesting, getCredential, accountCredential, getStorageConfig } = await import(
         "../src/config.js"
       );
+      const { _resetIdentityCredentialForTesting } = await import("../src/utils/identity-credential.js");
       _resetConfigForTesting();
+      _resetIdentityCredentialForTesting();
 
-      const cred = await getCredential(getStorageConfig());
-      expect((cred as any)._isMockCredential).toBe(true);
-      expect(mockDefaultAzureCredential).toHaveBeenCalledTimes(1);
+      const config = getStorageConfig();
+      const keyCredential = vi.fn();
+      const cred = getCredential(config);
+      // One object for every client and call, and no key credential made.
+      expect(getCredential(config)).toBe(cred);
+      expect(accountCredential(config, keyCredential)).toBe(cred);
+      expect(keyCredential).not.toHaveBeenCalled();
+      // @azure/identity is loaded on the first token request alone.
+      expect(mockManagedIdentityCredential).not.toHaveBeenCalled();
 
+      const token = await (cred as { getToken(s: string): Promise<{ token: string }> }).getToken(
+        "https://storage.azure.com/.default",
+      );
+      expect(token.token).toBe("synthetic-token");
+      await (cred as { getToken(s: string): Promise<unknown> }).getToken("https://storage.azure.com/.default");
+      expect(mockManagedIdentityCredential).toHaveBeenCalledTimes(1);
+      expect(mockManagedIdentityCredential).toHaveBeenCalledWith({ clientId: "00000000-0000-0000-0000-00000000c1d0" });
+      expect(mockDefaultAzureCredential).not.toHaveBeenCalled();
+      expect(getToken).toHaveBeenCalledTimes(2);
+
+      _resetIdentityCredentialForTesting();
       vi.doUnmock("@azure/identity");
     });
   });

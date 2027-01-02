@@ -105,7 +105,7 @@ export function serverAccountBlobReader(config: StorageConfig, maxBytes: number,
   let service: BlobServiceClient | null = null;
 
   async function client(): Promise<BlobServiceClient> {
-    service ??= new BlobServiceClient(getServiceUrl(config, "blob"), await getCredential(config));
+    service ??= new BlobServiceClient(getServiceUrl(config, "blob"), getCredential(config));
     return service;
   }
 

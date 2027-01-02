@@ -201,6 +201,36 @@ const ARCHIVED_CODES = new Set([
 ]);
 
 /**
+ * `@azure/identity`'s errors, by name: the managed identity could not get a
+ * token (no identity, no role to ask for one, or the token endpoint failed).
+ * Matched by name, so this module never loads the package. The values are
+ * this module's own literals, so what is answered or logged is never text
+ * taken from the error.
+ */
+const IDENTITY_ERROR_KINDS: ReadonlyMap<string, string> = new Map([
+  ["CredentialUnavailableError", "CredentialUnavailableError"],
+  ["AuthenticationError", "AuthenticationError"],
+  ["AggregateAuthenticationError", "AggregateAuthenticationError"],
+  ["AuthenticationRequiredError", "AuthenticationRequiredError"],
+]);
+
+/**
+ * The kind of `@azure/identity` error `err` is (a literal of this module),
+ * or null when it is not one. Its message can name the identity's client id
+ * and the token endpoint, so it is never passed on or logged; callers use
+ * the kind and {@link identityErrorMessage}.
+ */
+export function identityErrorKind(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  return IDENTITY_ERROR_KINDS.get(err.name) ?? null;
+}
+
+/** The caller-safe message for an identity error of `kind` (from {@link identityErrorKind}). */
+export function identityErrorMessage(kind: string): string {
+  return `The server's managed identity could not get a token for Azure Storage (${kind}).`;
+}
+
+/**
  * Type guard for Azure SDK RestError instances.
  *
  * We duck-type rather than importing RestError to avoid pulling in the
@@ -301,6 +331,18 @@ export function mapRestError(err: unknown): StructuredError {
         ...(typeof e.field === "string" ? { field: e.field } : {}),
       };
     }
+  }
+
+  // ── Managed identity could not get a token ─────────────────────────────
+
+  const identityKind = identityErrorKind(err);
+  if (identityKind) {
+    return {
+      code: "backend",
+      status: null,
+      message: identityErrorMessage(identityKind),
+      retryable: false,
+    };
   }
 
   // ── Azure RestError ────────────────────────────────────────────────────
@@ -558,5 +600,37 @@ export function wrapToolErrorHandler(server: McpServer): void {
       args[args.length - 1] = wrappedHandler;
     }
     return (origTool as Function).apply(server, args);
+  };
+}
+
+// ── server.resource() wrapper ────────────────────────────────────────────────
+
+/**
+ * Patch `server.resource()` so a resource read that fails answers a
+ * caller-safe message: the structured error's message ({@link mapRestError}),
+ * in which an identity error is named by its kind alone and an Azure error's
+ * SAS parameters and blob paths are removed. Without it the MCP SDK answers
+ * the thrown error's own message.
+ *
+ * Must be called **before** any resource registrations.
+ *
+ * @param server - The McpServer instance to patch.
+ */
+export function wrapResourceErrorHandler(server: McpServer): void {
+  const origResource = server.resource.bind(server);
+
+  (server as any).resource = function patchedResource(...args: unknown[]) {
+    // The last argument is always the read callback.
+    const handler = args[args.length - 1];
+    if (typeof handler === "function") {
+      args[args.length - 1] = async (...handlerArgs: unknown[]) => {
+        try {
+          return await (handler as Function).apply(null, handlerArgs);
+        } catch (err: unknown) {
+          throw new Error(mapRestError(err).message);
+        }
+      };
+    }
+    return (origResource as Function).apply(server, args);
   };
 }

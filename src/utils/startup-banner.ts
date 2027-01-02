@@ -51,6 +51,28 @@ export interface StartupBannerOptions {
   customerMapSource?: "file" | "set-storage";
   /** Whether the map's signature is checked. */
   customerMapSigned?: boolean;
+  /** How the server's own account is signed in to; omitted: no line (output as before). */
+  storageAuth?: "managed_identity" | "shared_key" | "dual";
+  /** With managed identity: which identity (AZURE_CLIENT_ID set or not). */
+  storageIdentity?: "user-assigned" | "system-assigned";
+  /**
+   * With managed identity: false when NODE_ENV is not production, so the
+   * credential is DefaultAzureCredential (a developer's sign-in allowed).
+   */
+  storageIdentityOnly?: boolean;
+}
+
+/** The storage sign-in on the banner: allowlisted words only, never the client id. */
+function storageAuthWords(
+  auth: "managed_identity" | "shared_key" | "dual",
+  identity: "user-assigned" | "system-assigned" | undefined,
+  identityOnly: boolean | undefined,
+): string {
+  if (auth === "shared_key") return "ACCOUNT KEY";
+  const which = identity === "user-assigned" ? "user-assigned" : "system-assigned";
+  const linkSigning = auth === "dual" ? "account key kept to sign links" : "no account key";
+  const chain = identityOnly === false ? "; DefaultAzureCredential, as NODE_ENV is not production" : "";
+  return `MANAGED IDENTITY (${which}; ${linkSigning}${chain})`;
 }
 
 /** The customer map's description on the banner: allowlisted words only. */
@@ -113,6 +135,9 @@ export function buildStartupBanner(o: StartupBannerOptions): string[] {
     `   JSON limit   : ${mib(o.maxJsonBodyBytes)}mb`,
     `   Upload limit : ${mib(o.maxUploadBytes)}mb (streaming to Azure)`,
   );
+  if (o.storageAuth) {
+    lines.push(`   Storage auth : ${storageAuthWords(o.storageAuth, o.storageIdentity, o.storageIdentityOnly)}`);
+  }
   if (o.customerMapCustomers !== undefined && o.customerMapCustomers !== null) {
     const map = customerMapWords(o.customerMapSource, o.customerMapSigned);
     lines.push(`   Customers    : ENABLED (${map}, ${int(o.customerMapCustomers)} customers; each key opens its own account)`);

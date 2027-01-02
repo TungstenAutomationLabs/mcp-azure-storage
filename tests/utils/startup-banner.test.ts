@@ -85,6 +85,30 @@ describe("buildStartupBanner", () => {
   });
 });
 
+describe("buildStartupBanner with the storage sign-in", () => {
+  it("prints no storage line when it is not given (output as before)", () => {
+    expect(buildStartupBanner(base).join("\n")).not.toContain("Storage auth");
+  });
+
+  it("names the mode and the kind of identity, never the client id", () => {
+    const key = buildStartupBanner({ ...base, storageAuth: "shared_key" }).join("\n");
+    expect(key).toContain("Storage auth : ACCOUNT KEY");
+    const identity = buildStartupBanner({ ...base, storageAuth: "managed_identity", storageIdentity: "user-assigned" }).join("\n");
+    expect(identity).toContain("Storage auth : MANAGED IDENTITY (user-assigned; no account key)");
+    const dual = buildStartupBanner({ ...base, storageAuth: "dual", storageIdentity: "system-assigned" }).join("\n");
+    expect(dual).toContain("Storage auth : MANAGED IDENTITY (system-assigned; account key kept to sign links)");
+  });
+
+  it("says when the credential is DefaultAzureCredential, as NODE_ENV is not production", () => {
+    const text = buildStartupBanner({
+      ...base, storageAuth: "managed_identity", storageIdentity: "user-assigned", storageIdentityOnly: false,
+    }).join("\n");
+    expect(text).toContain(
+      "Storage auth : MANAGED IDENTITY (user-assigned; no account key; DefaultAzureCredential, as NODE_ENV is not production)",
+    );
+  });
+});
+
 describe("buildStartupBanner with a customer map", () => {
   it("prints no customer line without a map (output as before)", () => {
     expect(buildStartupBanner(base).join("\n")).not.toContain("Customers");

@@ -56,7 +56,7 @@ vi.mock("../src/config.js", () => ({
     useManagedIdentity: false,
     blobServiceUrl: "http://127.0.0.1:10000/devstoreaccount1",
   }),
-  getCredential: vi.fn().mockResolvedValue({}),
+  getCredential: vi.fn().mockReturnValue({}),
   getSharedKeyCredential: vi.fn().mockReturnValue({}),
   hasSharedKey: vi.fn().mockReturnValue(true),
 }));

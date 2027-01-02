@@ -187,6 +187,23 @@ describe("structured-errors", () => {
   // ── Unit tests for mapRestError ──────────────────────────────────────────
 
   describe("mapRestError", () => {
+    it.each(["CredentialUnavailableError", "AuthenticationError", "AggregateAuthenticationError", "AuthenticationRequiredError"])(
+      "maps a managed identity's %s to backend by its name alone",
+      (name) => {
+        const err = new Error(
+          "ManagedIdentityCredential: synthetic failure for client 00000000-0000-0000-0000-00000000c1d0 at http://169.254.169.254",
+        );
+        err.name = name;
+        const result = mapRestError(err);
+        expect(result).toEqual({
+          code: "backend",
+          status: null,
+          message: `The server's managed identity could not get a token for Azure Storage (${name}).`,
+          retryable: false,
+        });
+      },
+    );
+
     it("maps 404 BlobNotFound to not_found", () => {
       const err = makeRestError({
         message: "The specified blob does not exist.",

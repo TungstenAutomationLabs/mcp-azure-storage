@@ -49,26 +49,77 @@ import {
 import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
 import { debug, error as logError } from "./utils/otel-logger.js";
 import { errorLogAttributes } from "./utils/error-log.js";
+import { type ErrorCode, identityErrorKind, identityErrorMessage, mapRestError } from "./utils/errors.js";
 
 // -- BlobServiceClient for /upload --------------------------------------------
 // One client per account configuration, reused across uploads as the single
-// client of earlier versions was (a managed identity credential keeps its
-// token). Keyed by the configuration object itself: the server's own is one
-// object for the life of the process, and a customer's is a new object each
-// time its secrets are read, so a client is never shared between accounts and
-// one built with an old key is dropped with it.
-const uploadClients = new WeakMap<StorageConfig, Promise<BlobServiceClient>>();
+// client of earlier versions was. With managed identity every client shares
+// the server's one credential, which keeps its token. Keyed by the
+// configuration object itself: the server's own is one object for the life of
+// the process, and a customer's is a new object each time its secrets are
+// read, so a client is never shared between accounts and one built with an
+// old key is dropped with it.
+const uploadClients = new WeakMap<StorageConfig, BlobServiceClient>();
 
-function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServiceClient> {
-  const known = uploadClients.get(config);
-  if (known) return known;
-  const created = getCredential(config).then(
-    (credential) => new BlobServiceClient(getServiceUrl(config, "blob"), credential),
-  );
-  uploadClients.set(config, created);
-  // A failure is not kept: the next upload tries again.
-  created.catch(() => uploadClients.delete(config));
-  return created;
+async function uploadBlobServiceClient(config: StorageConfig): Promise<BlobServiceClient> {
+  let client = uploadClients.get(config);
+  if (!client) {
+    client = new BlobServiceClient(getServiceUrl(config, "blob"), getCredential(config));
+    uploadClients.set(config, client);
+  }
+  return client;
+}
+
+/** What a client is told when an upload fails. */
+interface UploadFailureAnswer {
+  code: ErrorCode;
+  error: string;
+  suggestion: string;
+}
+
+const CHECK_LOGS = "Upload failed. Check server logs for details.";
+
+/**
+ * What a client is told when an upload fails: the structured error's code and
+ * a fixed sentence for it, each answer built here from literals, never the
+ * error's own text (Azure's message carries its request id and time, and an
+ * identity error's can name the identity). The cause is in the log, by its
+ * codes (utils/error-log).
+ */
+function uploadFailureAnswer(error: unknown, isTimeout: boolean): UploadFailureAnswer {
+  if (isTimeout) {
+    return {
+      code: "backend",
+      error: "The upload timed out.",
+      suggestion: "The upload timed out. For large files, use a write SAS URL to upload directly to Azure Blob Storage.",
+    };
+  }
+  const identityKind = identityErrorKind(error);
+  if (identityKind) {
+    return { code: "backend", error: identityErrorMessage(identityKind), suggestion: CHECK_LOGS };
+  }
+  switch (mapRestError(error).code) {
+    case "not_found":
+      return { code: "not_found", error: "The container does not exist.", suggestion: CHECK_LOGS };
+    case "already_exists":
+      return { code: "already_exists", error: "The blob already exists.", suggestion: CHECK_LOGS };
+    case "lease_lost":
+      return { code: "lease_lost", error: "The blob is leased by another client.", suggestion: CHECK_LOGS };
+    case "immutable":
+      return { code: "immutable", error: "The blob is protected by an immutability policy or legal hold.", suggestion: CHECK_LOGS };
+    case "archived":
+      return { code: "archived", error: "The blob is archived.", suggestion: CHECK_LOGS };
+    case "too_large":
+      return { code: "too_large", error: "File too large", suggestion: CHECK_LOGS };
+    case "rate_limited":
+      return { code: "rate_limited", error: "Azure Storage is busy; try again later.", suggestion: CHECK_LOGS };
+    case "invalid":
+      return { code: "invalid", error: "Azure Storage refused the request as invalid.", suggestion: CHECK_LOGS };
+    case "forbidden":
+      return { code: "forbidden", error: "Azure Storage refused the request.", suggestion: CHECK_LOGS };
+    default:
+      return { code: "backend", error: "The upload failed.", suggestion: CHECK_LOGS };
+  }
 }
 
 /**
@@ -433,7 +484,9 @@ export function createUploadHandler(maxUploadBytes: number) {
       } catch (error: unknown) {
         if (responded) return;
         responded = true;
-        const message = error instanceof Error ? error.message : "Upload failed";
+        // Used only to recognise the route's own markers and a timeout; never
+        // sent to the client or logged.
+        const message = error instanceof Error ? error.message : "";
 
         // Check if client aborted -- no point responding to a dead connection
         if (message === "client_aborted") {
@@ -454,18 +507,11 @@ export function createUploadHandler(maxUploadBytes: number) {
           return;
         }
 
-        // An Azure error by its codes and status, never Azure's own message (utils/error-log);
-        // the client's answer below keeps the message.
+        // An Azure error by its codes and status, never Azure's own message (utils/error-log).
         logError("Upload error", { ...errorLogAttributes(error), ...accountLogAttributes(account) });
         if (!res.headersSent) {
           const isTimeout = message.includes("timeout") || message.includes("ETIMEDOUT");
-          const status = isTimeout ? 504 : 500;
-          res.status(status).json({
-            error: message,
-            suggestion: status === 504
-              ? "The upload timed out. For large files, use a write SAS URL to upload directly to Azure Blob Storage."
-              : "Upload failed. Check server logs for details.",
-          });
+          res.status(isTimeout ? 504 : 500).json(uploadFailureAnswer(error, isTimeout));
         }
       }
     });
@@ -477,7 +523,7 @@ export function createUploadHandler(maxUploadBytes: number) {
       filePassThrough?.destroy(err);
       logError("Busboy parse error", { error: err.message });
       if (!res.headersSent) {
-        res.status(400).json({ error: `Multipart parse error: ${err.message}` });
+        res.status(400).json({ code: "invalid", error: "The multipart form could not be parsed." });
       }
     });
 
