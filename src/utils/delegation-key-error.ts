@@ -18,6 +18,20 @@ const FAILURE_WORDS: Readonly<Record<DelegationKeyFailure, string>> = {
   backend: "Azure Storage could not answer",
 };
 
+/** The reasons, each a literal of this module. */
+const REASONS: ReadonlyMap<string, DelegationKeyFailure> = new Map([
+  ["forbidden", "forbidden"],
+  ["throttled", "throttled"],
+  ["identity", "identity"],
+  ["timeout", "timeout"],
+  ["backend", "backend"],
+] as const);
+
+/** The reason of `err`, as a literal of the closed set (for logs). */
+export function delegationKeyReason(err: DelegationKeyUnavailableError): DelegationKeyFailure {
+  return REASONS.get(err.reason) ?? "backend";
+}
+
 /** The caller-safe message for `reason`. */
 export function delegationKeyMessage(reason: DelegationKeyFailure): string {
   return `A user delegation key could not be fetched to sign the link: ${FAILURE_WORDS[reason]}.`;

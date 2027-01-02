@@ -37,6 +37,7 @@ import { PassThrough } from "stream";
 import { BlobServiceClient, BlobSASPermissions } from "@azure/storage-blob";
 import { type StorageConfig, getCredential, getServiceUrl } from "./config.js";
 import { signBlobLink } from "./utils/sas-signing.js";
+import { DelegationKeyUnavailableError, delegationKeyReason } from "./utils/delegation-key-error.js";
 import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
 import { debug, error as logError } from "./utils/otel-logger.js";
 import { errorLogAttributes } from "./utils/error-log.js";
@@ -119,6 +120,9 @@ const CONTAINER_NAME = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$/;
 /** The longest blob name Azure accepts. */
 const MAX_BLOB_NAME_LENGTH = 1024;
 
+/** Characters a direct upload link's blob name may not hold: control characters and backslashes. */
+const REFUSED_BLOB_NAME_CHARACTERS = /[\u0000-\u001f\u007f\\]/;
+
 /**
  * The direct upload link for a too-large upload: for the one blob named in
  * the query, write only, with SAS_PROTOCOL, for UPLOAD_LINK_EXPIRY_MINUTES
@@ -132,7 +136,14 @@ async function directUploadLink(
   blobName: unknown,
 ): Promise<{ url: string; minutes: number; expiresOn: Date } | null> {
   if (typeof containerName !== "string" || !CONTAINER_NAME.test(containerName)) return null;
-  if (typeof blobName !== "string" || blobName.length === 0 || blobName.length > MAX_BLOB_NAME_LENGTH) return null;
+  if (
+    typeof blobName !== "string"
+    || blobName.length === 0
+    || blobName.length > MAX_BLOB_NAME_LENGTH
+    || REFUSED_BLOB_NAME_CHARACTERS.test(blobName)
+  ) {
+    return null;
+  }
   try {
     // The request's account: the direct upload link opens it alone.
     const config = requestAccount(res).config;
@@ -146,8 +157,14 @@ async function directUploadLink(
     });
     return { url, minutes, expiresOn };
   } catch (err: unknown) {
-    // No link: the 413 is answered without one, as when no key was set.
-    debug("No direct upload link for a too-large upload", errorLogAttributes(err));
+    // No link: the 413 is answered without one, as when no key was set. Only
+    // values of a closed set are logged, never the error's text.
+    debug(
+      "No direct upload link for a too-large upload",
+      err instanceof DelegationKeyUnavailableError
+        ? { errorCode: "delegation_key_unavailable", reason: delegationKeyReason(err) }
+        : { errorCode: "backend" },
+    );
     return null;
   }
 }

@@ -780,7 +780,7 @@ With `AZURE_USE_MANAGED_IDENTITY=true` the server signs in to its storage accoun
 | Blob | Storage Blob Data Contributor | The blob tools and resources, `/upload`, and the customer map reader (Storage Blob Data Reader on `kd-customer-map` is enough for the reader alone) |
 | Queue | Storage Queue Data Contributor | The queue tools and resources |
 | Table | Storage Table Data Contributor | The table tools and resources |
-| File share | Storage File Data Privileged Contributor | The file share tools and resources. Azure Files takes a token over REST only with the backup intent, which the server sends; share-level operations (listing, creating and deleting shares) are not served over a token, and answer Azure's error |
+| File share | Storage File Data Privileged Contributor (`infra/main.bicep` does not grant it) | The file share tools and resources. Azure Files takes a token over REST only with the backup intent, which the server sends; share-level operations (listing, creating and deleting shares) are not served over a token, and answer Azure's error |
 
 A role can take a few minutes to apply after it is granted. Grant the roles before the server is switched to the identity. Disable the tools for a service the identity has no role on (`DISABLED_TOOLS`); a call to one answers Azure's refusal (`forbidden`).
 
@@ -812,7 +812,9 @@ From v1.9.0 a link (SAS) can be signed with a **user delegation key**, which the
 
 **When a key cannot be fetched**, the tool answers the structured error `delegation_key_unavailable`, with Azure's HTTP status and a fixed reason (`the identity may not ask for one`, `Azure Storage is busy`, `the managed identity could not get a token`, `the request timed out`, `Azure Storage could not answer`); it is retryable for the last three kinds. Under `user-delegation` it never falls back to the key. A too-large upload is refused as before, with no link in its answer.
 
-**The direct upload link** of a too-large `/upload` (with `containerName` and `blobName` in the query) is signed for its one blob, write only (`sp=w`, `sr=b`), with `SAS_PROTOCOL`, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set), for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling. Until v1.8.0 it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, whatever the settings said. A container name Azure would refuse, or a repeated parameter, gets no link.
+**The direct upload link** of a too-large `/upload` (with `containerName` and `blobName` in the query) is signed for its one blob, write only (`sp=w`, `sr=b`), with `SAS_PROTOCOL`, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set), for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling. Until v1.8.0 it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, whatever the settings said. A container name Azure would refuse, a blob name longer than 1,024 characters or holding a control character or backslash, or a repeated parameter, gets no link.
+
+**A delegated link names its signer**: `skoid` and `sktid` are the identity's object id and its tenant, as Azure builds such links. The server's logs redact both, as they do `sig`.
 
 **A customer's own account** (customer map) is still reached, and its links signed, with that customer's own key, whatever `SAS_SIGNING` says for the server's own account.
 

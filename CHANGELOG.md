@@ -22,8 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The direct upload link of a too-large `/upload` is narrowed** -- for its one blob (`sr=b`), write only (`sp=w`), with `SAS_PROTOCOL`, for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set); given only for a container name Azure accepts and a single blob name; the answer adds `expiresOn`. Until now it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, at `https://<account>.blob.core.windows.net`, whatever the settings said. This applies whichever way links are signed.
+- **The direct upload link of a too-large `/upload` is narrowed** -- for its one blob (`sr=b`), write only (`sp=w`), with `SAS_PROTOCOL`, for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set); given only for a container name Azure accepts and a single blob name of at most 1,024 characters with no control character or backslash; the answer adds `expiresOn`. Until now it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, at `https://<account>.blob.core.windows.net`, whatever the settings said. This applies whichever way links are signed.
 - **The comment at the top of [`config.ts`](src/config.ts)** says what the code does: it said the SAS tools "will attempt User Delegation SAS", which no code did before this release.
+
+- **A server on managed identity with no key now hands out links** -- under `SAS_SIGNING=auto` (the default) it signs them with a user delegation key, where v1.8.0 answered the link tools with an error; this includes a too-large upload's direct link, which `DISABLED_TOOLS` does not turn off.
+- **Logs** -- a delegated link's `skoid` and `sktid` (the signing identity's object id and its tenant) are redacted in logs, as `sig` is; a direct upload link that cannot be signed is logged at debug by a closed-set code and reason, never the error's text.
 
 ### Unchanged without the new settings
 

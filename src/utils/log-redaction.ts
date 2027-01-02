@@ -41,8 +41,9 @@ const SENSITIVE_ATTRIBUTE_NAME =
 const SECRET_IN_TEXT: RegExp[] = [
   // Azure connection-string parts: AccountKey=..., SharedAccessSignature=..., SharedAccessKey=...
   /((?:AccountKey|SharedAccessSignature|SharedAccessKey)=)[^;\s"']+/gi,
-  // Secret query parameters, in a URL (...&sig=...) or a bare SAS token string
-  /((?:^|[?&;\s])(?:sig|signature|token|access_token|refresh_token|id_token|password|pwd|secret|client_secret|api[-_]?key|key)=)[^&;\s"'#]+/gi,
+  // Secret query parameters, in a URL (...&sig=...) or a bare SAS token string;
+  // skoid and sktid name the identity and tenant that signed a delegated link.
+  /((?:^|[?&;\s])(?:sig|signature|token|access_token|refresh_token|id_token|password|pwd|secret|client_secret|api[-_]?key|key|skoid|sktid)=)[^&;\s"'#]+/gi,
   // Credentials in a URL: scheme://user:password@host
   /([a-z][a-z0-9+.-]*:\/\/)[^\s/@:"']+:[^\s/@"']+@/gi,
   // Authorization: Bearer <token> / Basic <credentials>

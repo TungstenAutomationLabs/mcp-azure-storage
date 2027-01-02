@@ -316,6 +316,8 @@ describe("the direct upload link is narrowed to one blob", () => {
     ["a container name Azure refuses", "containerName=Bad_Name&blobName=a.bin"],
     ["a repeated container name", "containerName=docs&containerName=other&blobName=a.bin"],
     ["no blob name", "containerName=docs"],
+    ["a blob name with a control character", "containerName=docs&blobName=a%0Ab.bin"],
+    ["a blob name with a backslash", "containerName=docs&blobName=a%5Cb.bin"],
   ])("gives no link for %s", async (_label, query) => {
     start({ AZURE_STORAGE_ACCOUNT_KEY: SYNTHETIC_ACCOUNT_KEY });
     const res = await request(app)

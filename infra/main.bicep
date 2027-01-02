@@ -66,6 +66,8 @@ param existingStorageAccountKey string = ''
 // needs data roles on the account: granted below for an account this
 // template makes (Blob Data Contributor includes Get User Delegation Key);
 // for an existing account (BYOSA), grant them yourself before deploying.
+// No file share role is granted: disable the file share tools
+// (disabledTools) or grant Storage File Data Privileged Contributor.
 param useManagedIdentity bool = false
 
 // -- Storage Lifecycle Policy Mode ---------------------------------------------

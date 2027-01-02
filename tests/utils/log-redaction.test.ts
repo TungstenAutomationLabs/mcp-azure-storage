@@ -120,6 +120,13 @@ describe("log-redaction SAS forms", () => {
     expect(redactSecretsInText("SharedAccessSignature=sv=2024&sig=abc;BlobEndpoint=x"))
       .not.toContain("abc");
   });
+  it("redacts the identity and tenant a delegated link names", () => {
+    const link = "https://acct.blob.core.windows.net/c/b?sv=2025&skoid=11111111-aaaa&sktid=22222222-bbbb&skt=2027&sig=abc";
+    const out = redactSecretsInText(link);
+    expect(out).toContain(`skoid=${LOG_REDACTED}&sktid=${LOG_REDACTED}&skt=2027&sig=${LOG_REDACTED}`);
+    expect(out).not.toContain("11111111");
+    expect(out).not.toContain("22222222");
+  });
   it("does not touch words that merely contain sig", () => {
     expect(redactSecretsInText("design=final; assign=x")).toBe("design=final; assign=x");
   });
