@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] -- 2027-01-02
+
+### Added
+
+- **Links signed with a user delegation key** (`SAS_SIGNING`) -- every signing path (`blob-get-sas-url`, `blob-read` with `returnUrl`, `blob-get-container-sas`, `util-refresh-blob-sas`, `util-refresh-container-sas`, and the direct upload link of a too-large `/upload`) now signs through one module ([`sas-signing.ts`](src/utils/sas-signing.ts)), with the account key or with a user delegation key fetched with the managed identity ([`user-delegation.ts`](src/utils/user-delegation.ts)). With v1.8.0's identity for every client, a server with `AZURE_USE_MANAGED_IDENTITY=true` and no account key now serves every tool, links included. See the README section "Signed links with a user delegation key".
+  - **`SAS_SIGNING`**: `auto` (the default: the key when one is set, as before, else a user delegation key), `user-delegation` (never the key, even when one is set; needs managed identity) or `account-key` (`key` is read the same; needs the key). A customer's own account is always signed with that customer's own key.
+  - **One key a refresh period for each account**, reused for `USER_DELEGATION_KEY_REFRESH_SECONDS` (default 300) and asked to be valid for that period plus `SAS_MAX_EXPIRY_MINUTES`, so a link signed just before a refresh keeps its whole life; concurrent links share one fetch. The server refuses to start when the two add up to more than seven days (Azure's limit), when links may be delegated.
+  - **A key that cannot be fetched** is the new structured error `delegation_key_unavailable`, with Azure's status and a fixed reason (never Azure's message); retryable when Azure was busy, timed out or failed; not kept, so the next link tries again; and under `user-delegation` never falls back to the key.
+  - **`store-info`** adds `sas.signing` (`account-key` or `user-delegation`).
+- **`UPLOAD_LINK_EXPIRY_MINUTES`** (default 60) -- the life of a too-large upload's direct link, never longer than `SAS_MAX_EXPIRY_MINUTES`.
+- **`infra/main.bicep`: `useManagedIdentity`** (default false; `AZURE_USE_MANAGED_IDENTITY` in `azd`) -- true deploys the server with `AZURE_USE_MANAGED_IDENTITY=true`, `AZURE_CLIENT_ID` (its user-assigned identity) and `SAS_SIGNING=user-delegation`, and passes no account key, as a setting or a secret.
+- **Tests** -- [`delegation-signing.test.ts`](tests/delegation-signing.test.ts) through the real middleware, handler and size guard: every signing path gives a delegated link (`skoid`, `sktid`, `skt`, `ske`, `sks`, `skv`) and makes no key credential, under `user-delegation` with and without a key and `auto` without one; one key for many links, valid for the period plus the ceiling, each link ending before its key; `contentDisposition` signed in; a failed fetch answered `delegation_key_unavailable` with no fallback; the key mode unchanged; the narrowed upload link. [`user-delegation.test.ts`](tests/utils/user-delegation.test.ts) (a fake clock) and [`sas-signing-settings.test.ts`](tests/utils/sas-signing-settings.test.ts) cover the refresh, the lifetime, the accounts kept apart, the failures and each refused start. [`delegation-integration.test.ts`](tests/integration/delegation-integration.test.ts) runs against Azurite in its OAuth mode when `TEST_AZURITE_OAUTH_BLOB_URL` is set: a delegated link opens its blob, one with an altered signature is refused, and a too-large upload's direct link writes its blob.
+
+### Changed
+
+- **The direct upload link of a too-large `/upload` is narrowed** -- for its one blob (`sr=b`), write only (`sp=w`), with `SAS_PROTOCOL`, for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set); given only for a container name Azure accepts and a single blob name; the answer adds `expiresOn`. Until now it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, at `https://<account>.blob.core.windows.net`, whatever the settings said. This applies whichever way links are signed.
+- **The comment at the top of [`config.ts`](src/config.ts)** says what the code does: it said the SAS tools "will attempt User Delegation SAS", which no code did before this release.
+
+### Unchanged without the new settings
+
+- With the account key and `SAS_SIGNING` unset or `account-key`, links are signed with the key, as in v1.8.0 (the direct upload link aside, above).
+
 ## [1.8.0] -- 2027-01-02
 
 ### Added

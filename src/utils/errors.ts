@@ -19,6 +19,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { trace, SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import { maybeScrubBlobName, maybeScrubContainerName, REDACTED_PLACEHOLDER } from "./pii-scrubber.js";
 import { recordToolFailure } from "./error-telemetry.js";
+import { DelegationKeyUnavailableError, delegationKeyMessage } from "./delegation-key-error.js";
 
 // ── Structured error shape ───────────────────────────────────────────────────
 
@@ -38,6 +39,7 @@ export type ErrorCode =
   | "rate_limited"
   | "invalid"
   | "forbidden"
+  | "delegation_key_unavailable"
   | "backend";
 
 /**
@@ -331,6 +333,17 @@ export function mapRestError(err: unknown): StructuredError {
         ...(typeof e.field === "string" ? { field: e.field } : {}),
       };
     }
+  }
+
+  // ── No user delegation key to sign a link with ─────────────────────────
+
+  if (err instanceof DelegationKeyUnavailableError) {
+    return {
+      code: "delegation_key_unavailable",
+      status: err.status,
+      message: delegationKeyMessage(err.reason),
+      retryable: err.retryable,
+    };
   }
 
   // ── Managed identity could not get a token ─────────────────────────────

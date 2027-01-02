@@ -20,24 +20,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { formatSchema, formatResponse } from "../utils/format.js";
 import {
-  generateBlobSASQueryParameters,
-  BlobSASPermissions,
-  ContainerSASPermissions,
-  SASProtocol,
-} from "@azure/storage-blob";
-import {
   type StorageConfig,
-  getSharedKeyCredential,
   resolveSasExpiry,
-  getSasProtocol,
   validateBlobPermissions,
   validateContainerPermissions,
   getBlobServiceBaseUrl,
+  sasSigningMode,
   storageAuthMode,
 } from "../config.js";
+import { signBlobLink, signContainerSas } from "../utils/sas-signing.js";
 import { parseDisabledTools } from "../utils/disabled-tools.js";
 import { describeEndpoint } from "../utils/safe-url.js";
-import { buildContentDisposition } from "../utils/content-disposition.js";
 
 /**
  * Register all 8 utility tools on the given MCP server.
@@ -138,31 +131,14 @@ export function registerUtilityTools(server: McpServer, config: StorageConfig): 
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol(config);
-
-      // Build optional Content-Disposition override for the SAS rscd parameter
-      const sasValues: Record<string, unknown> = {
+      // Signed with the key or a user delegation key, as SAS_SIGNING says (utils/sas-signing)
+      const { url, sasToken } = await signBlobLink(config, {
         containerName,
         blobName,
         permissions: parsedPermissions,
-        startsOn: new Date(),
         expiresOn,
-        protocol,
-      };
-      if (contentDisposition === "attachment") {
-        sasValues.contentDisposition = buildContentDisposition(blobName);
-      } else if (contentDisposition === "inline") {
-        sasValues.contentDisposition = "inline";
-      }
-
-      const sasToken = generateBlobSASQueryParameters(
-        sasValues as any,
-        credential
-      ).toString();
-
-      const baseUrl = getBlobServiceBaseUrl(config);
-      const url = `${baseUrl}/${containerName}/${blobName}?${sasToken}`;
+        contentDisposition,
+      });
 
       return formatResponse({
         url,
@@ -200,21 +176,12 @@ export function registerUtilityTools(server: McpServer, config: StorageConfig): 
       // Resolve expiry with ceiling enforcement
       const { expiresOn } = resolveSasExpiry(config, expiryMinutes, expiryHours);
 
-      const credential = getSharedKeyCredential(config);
-      const protocol = getSasProtocol(config);
-      const sasToken = generateBlobSASQueryParameters(
-        {
-          containerName,
-          permissions: parsedPermissions,
-          startsOn: new Date(),
-          expiresOn,
-          protocol,
-        },
-        credential
-      ).toString();
-
-      const baseUrl = getBlobServiceBaseUrl(config);
-      const connectionString = `DefaultEndpointsProtocol=https;BlobEndpoint=${baseUrl};SharedAccessSignature=${sasToken}`;
+      // Signed with the key or a user delegation key, as SAS_SIGNING says (utils/sas-signing)
+      const { sasToken, connectionString } = await signContainerSas(config, {
+        containerName,
+        permissions: parsedPermissions,
+        expiresOn,
+      });
 
       return formatResponse({
         containerName,
@@ -335,7 +302,7 @@ export function registerUtilityTools(server: McpServer, config: StorageConfig): 
 
   server.tool(
     "store-info",
-    "Read-only snapshot of server runtime configuration, limits, disabled tools, auth mode, " +
+    "Read-only snapshot of server runtime configuration, limits, disabled tools, auth mode, how links are signed, " +
       "and capabilities. Use this to discover upload/body size limits, SAS expiry ceilings, " +
       "which tools are disabled, and how the server authenticates to Azure Storage. " +
       "No secrets or tokens are included. Returns JSON with 'ok', 'limits', 'sas', " +
@@ -377,6 +344,8 @@ export function registerUtilityTools(server: McpServer, config: StorageConfig): 
           },
           sas: {
             protocol,
+            // How this account's links are signed: "account-key" or "user-delegation".
+            signing: sasSigningMode(config),
           },
           disabledTools,
           auth: {

@@ -104,6 +104,7 @@ mcp-azure-storage/
 │   │   └── utility-tools.ts       #  8 tools -- base64, SAS refresh, MIME lookup, upload info, store-info
 │   ├── utils/
 │   │   ├── content-disposition.ts # RFC 6266/8187 Content-Disposition header builder for SAS URLs
+│   │   ├── delegation-key-error.ts # The error when no user delegation key can be fetched
 │   │   ├── credentials.ts         # Constant-time API key comparison (SHA-256 + timingSafeEqual)
 │   │   ├── disabled-tools.ts      # Parses DISABLED_TOOLS env var and builds forbidden error responses
 │   │   ├── errors.ts              # Structured error mapping + server.tool() wrapper
@@ -118,9 +119,12 @@ mcp-azure-storage/
 │   │   ├── pii-scrubber.ts        # SHA-256 hashing of blob/container names in telemetry
 │   │   ├── rate-limit-key.ts      # API-key-aware rate limit identity builder
 │   │   ├── safe-url.ts            # Strip secrets from URLs for safe display
+│   │   ├── sas-signing.ts         # Every signed link: the account key or a user delegation key (SAS_SIGNING)
+│   │   ├── sas-signing-settings.ts # SAS_SIGNING and its settings, defaults and rules
 │   │   ├── startup-banner.ts      # Server startup banner (state words only, no secrets)
 │   │   ├── table-clients.ts       # The table clients for an account: identity or named key
-│   │   └── tls.ts                 # TLS certificate loading, validation, hot-reload watcher
+│   │   ├── tls.ts                 # TLS certificate loading, validation, hot-reload watcher
+│   │   └── user-delegation.ts     # One user delegation key a refresh period for each account
 │   ├── types/
 │   │   └── busboy.d.ts            # Type declarations for busboy streaming parser
 │   └── resources/
@@ -145,6 +149,7 @@ mcp-azure-storage/
 │   ├── setup.ts                   # Test env bootstrap (dummy credentials)
 │   ├── config.test.ts             # Config module tests
 │   ├── identity-mode.test.ts      # Managed identity with no key: every tool, resource and upload, one credential
+│   ├── delegation-signing.test.ts # Every signing path by user delegation; the narrowed upload link; no fallback to the key
 │   ├── instrumentation.test.ts    # OTel instrumentation bootstrap tests
 │   ├── server-security.test.ts    # CWE-312/798 regression (banner, rate-limit, auth)
 │   ├── server-customer-map.test.ts # Real server with a customer map (start-up, refusals, no secrets in output)
@@ -199,6 +204,8 @@ mcp-azure-storage/
 │   │   ├── error-telemetry.test.ts     # Answers and faults on the tool span, bounded values only
 │   │   ├── format.test.ts              # JSON/HTML/MD formatting
 │   │   ├── identity-credential.test.ts # The one managed identity credential: which credential, made once
+│   │   ├── sas-signing-settings.test.ts # SAS_SIGNING, its defaults and the refused starts
+│   │   ├── user-delegation.test.ts     # One delegation key a refresh period, its life, failures (a fake clock)
 │   │   ├── log-redaction.test.ts       # Credential redaction in log attributes/messages
 │   │   ├── metrics.test.ts             # OTel counter utilities and tool-name sanitisation
 │   │   ├── otel-logger.test.ts         # OTel logger dual-output tests
@@ -213,6 +220,7 @@ mcp-azure-storage/
 │   └── integration/
 │       ├── blob-integration.test.ts               # Azurite blob CRUD smoke test
 │       ├── customer-map-blob-integration.test.ts  # Azurite: the map from set storage, signed, bounded reads
+│       ├── delegation-integration.test.ts         # Azurite OAuth: links signed by user delegation key, opened and refused
 │       ├── queue-integration.test.ts              # Azurite queue CRUD smoke test
 │       ├── routes-integration.test.ts             # Azurite: the /mcp and /upload routes as mounted
 │       ├── table-integration.test.ts              # Azurite table CRUD smoke test
@@ -333,6 +341,7 @@ Every error includes a `code` field from this fixed set:
 | `rate_limited` | 429 | Too many requests — back off and retry. | `retryAfterSeconds` |
 | `invalid` | 400 | A parameter or request value is invalid. | `field` (the invalid parameter name) |
 | `forbidden` | 403 | The request is not authorised for this operation. | — |
+| `delegation_key_unavailable` | Azure's status, or null | No user delegation key could be fetched to sign a link ([Signed links with a user delegation key](#signed-links-with-a-user-delegation-key)). The message gives a fixed reason, never Azure's words. Retryable when Azure was busy, timed out or failed. | `status` |
 | `backend` | 5xx / null | An unexpected server-side or network error. | `azureCode`, `status` |
 
 ### Common Fields
@@ -460,7 +469,8 @@ The `store-info` tool returns a read-only snapshot of the server's runtime confi
     "sasMaxExpiryMinutes": 1440
   },
   "sas": {
-    "protocol": "https"
+    "protocol": "https",
+    "signing": "account-key"
   },
   "disabledTools": [],
   "auth": {
@@ -484,6 +494,7 @@ The `store-info` tool returns a read-only snapshot of the server's runtime confi
 | `limits.maxJsonBodyBytes` | Maximum JSON body size for `/mcp` (env: `MAX_JSON_BODY_BYTES`, default 50 MiB). |
 | `limits.sasMaxExpiryMinutes` | Ceiling for SAS token lifetime (env: `SAS_MAX_EXPIRY_MINUTES`, default 1440). |
 | `sas.protocol` | SAS protocol: `"https"` or `"https,http"` (env: `SAS_PROTOCOL`). |
+| `sas.signing` | How the presenting account's links are signed: `"account-key"` or `"user-delegation"` (env: `SAS_SIGNING`; a customer's account always `"account-key"`). |
 | `disabledTools` | Canonical (lowercase) list of tools disabled via `DISABLED_TOOLS`. |
 | `auth.mode` | Authentication mode: `"shared_key"`, `"managed_identity"`, or `"dual"`. |
 | `auth.accountName` | The storage account the presented key opens: the server's own account (`AZURE_STORAGE_ACCOUNT_NAME`), or with a customer map, the presenting customer's own account. |
@@ -631,7 +642,9 @@ Use `blob-get-container-sas` to generate a write-enabled SAS URL, then upload di
 }
 ```
 
-Then upload directly to Azure Blob Storage using the SAS token from the response — no size limits from the MCP server.
+Then upload directly to Azure Blob Storage using the SAS token from the response, with no size limit from the MCP server.
+
+A too-large `POST /upload` that names `containerName` and `blobName` in its query string is also answered (HTTP 413) with `directUploadUrl`: a write-only link for that one blob, signed with `SAS_PROTOCOL`, valid for `UPLOAD_LINK_EXPIRY_MINUTES` within `SAS_MAX_EXPIRY_MINUTES` (see [Signed links with a user delegation key](#signed-links-with-a-user-delegation-key)).
 
 ---
 
@@ -771,11 +784,37 @@ With `AZURE_USE_MANAGED_IDENTITY=true` the server signs in to its storage accoun
 
 A role can take a few minutes to apply after it is granted. Grant the roles before the server is switched to the identity. Disable the tools for a service the identity has no role on (`DISABLED_TOOLS`); a call to one answers Azure's refusal (`forbidden`).
 
-**Signed links.** In v1.8.0 a signed link (`blob-get-sas-url`, `blob-read` with `returnUrl`, `blob-get-container-sas`, `util-refresh-blob-sas`, `util-refresh-container-sas`, and the direct upload link a too-large `/upload` is given) is still signed with the account key. Without the key, those tools answer a structured error (`backend`, `status: null`) and every other tool works; the too-large upload's answer carries no link.
+**Signed links.** From v1.9.0, with the identity and no key, links are signed with a user delegation key (`SAS_SIGNING=auto`, the default, or `user-delegation`); see [Signed links with a user delegation key](#signed-links-with-a-user-delegation-key). With the key also set and `SAS_SIGNING=auto`, links are signed with the key, as before. (In v1.8.0 alone, without the key, the link tools answered a structured error.)
 
 **When the identity cannot get a token** (no identity, or the token endpoint failed), a tool answers `backend` with the error's kind alone (for example `CredentialUnavailableError`), a resource read and `/upload` answer the same sentence, and the log carries the same kind: never the error's message, which can name the identity and the token endpoint. The startup banner says `DefaultAzureCredential, as NODE_ENV is not production` when the developer credential chain is in use.
 
 **Unchanged with `AZURE_USE_MANAGED_IDENTITY=false`** (the default): every client signs with the account key, as in v1.7.0. A customer's own account (see [Serving several customers](#serving-several-customers-customer-map)) is still reached with that customer's own key.
+
+---
+
+## Signed links with a user delegation key
+
+From v1.9.0 a link (SAS) can be signed with a **user delegation key**, which the server fetches from Azure with its managed identity, instead of the account key. With the identity and no key, the server then needs no key at all, and the account can refuse key sign-in (`allowSharedKeyAccess: false`), which still allows user delegation links.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SAS_SIGNING` | `auto` | `auto`: the account key when one is set (as before), else a user delegation key. `user-delegation`: always a user delegation key, never the key, even when one is set (needs `AZURE_USE_MANAGED_IDENTITY=true`). `account-key` (or `key`): always the key (needs `AZURE_STORAGE_ACCOUNT_KEY`). |
+| `USER_DELEGATION_KEY_REFRESH_SECONDS` | `300` | How long one user delegation key is used before the next is fetched (60 to 86400). |
+| `UPLOAD_LINK_EXPIRY_MINUTES` | `60` | The life of the direct upload link a too-large `/upload` is given, never longer than `SAS_MAX_EXPIRY_MINUTES`. |
+
+**Every signing path** signs the same way ([`sas-signing.ts`](src/utils/sas-signing.ts)): `blob-get-sas-url`, `blob-read` with `returnUrl`, `blob-get-container-sas`, `util-refresh-blob-sas`, `util-refresh-container-sas`, and the direct upload link of a too-large `/upload`. (`util-get-upload-url` signs nothing: it describes `POST /upload`.) A delegated link carries the fields `skoid`, `sktid`, `skt`, `ske`, `sks` and `skv`, and a requested `contentDisposition` is signed into it as with the key.
+
+**One key a refresh period** ([`user-delegation.ts`](src/utils/user-delegation.ts)). One key is held for each account and reused for `USER_DELEGATION_KEY_REFRESH_SECONDS`; the first link after that fetches the next. Each key is asked to be valid from the moment it is fetched for the refresh period plus `SAS_MAX_EXPIRY_MINUTES`, so a link signed just before the refresh, for the longest life allowed, still ends before its key. Azure allows a key at most seven days, so the server refuses to start when the two settings add up to more (only when links may be signed by user delegation).
+
+**What a delegated link can do.** Azure checks each use against both the link's own permissions and the identity's role on the account: a link never grants more than the identity has. Revoking the account's user delegation keys (`revokeUserDelegationKeys`) ends every link signed with them at once; the server signs with a new key within `USER_DELEGATION_KEY_REFRESH_SECONDS`, and until then new links fail in the same way.
+
+**The role.** Get User Delegation Key needs `Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action` at the account, which Storage Blob Data Contributor includes (Storage Blob Delegator grants it alone).
+
+**When a key cannot be fetched**, the tool answers the structured error `delegation_key_unavailable`, with Azure's HTTP status and a fixed reason (`the identity may not ask for one`, `Azure Storage is busy`, `the managed identity could not get a token`, `the request timed out`, `Azure Storage could not answer`); it is retryable for the last three kinds. Under `user-delegation` it never falls back to the key. A too-large upload is refused as before, with no link in its answer.
+
+**The direct upload link** of a too-large `/upload` (with `containerName` and `blobName` in the query) is signed for its one blob, write only (`sp=w`, `sr=b`), with `SAS_PROTOCOL`, at the account's own blob address (`AZURE_BLOB_SERVICE_URL` when set), for `UPLOAD_LINK_EXPIRY_MINUTES` within the ceiling. Until v1.8.0 it was signed for the whole container (`rwl`), on HTTPS and HTTP, for an hour, whatever the settings said. A container name Azure would refuse, or a repeated parameter, gets no link.
+
+**A customer's own account** (customer map) is still reached, and its links signed, with that customer's own key, whatever `SAS_SIGNING` says for the server's own account.
 
 ---
 
@@ -1466,6 +1505,9 @@ echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" >> .env
 | `SAS_EXPIRY_HOURS` | No | `24` | Default SAS token expiry (hours) |
 | `SAS_DEFAULT_PERMISSIONS` | No | `rl` | Default SAS permissions |
 | `SAS_MAX_EXPIRY_MINUTES` | No | `1440` | Maximum allowed SAS token lifetime in minutes (ceiling). Requests for `expiryMinutes` (or `expiryHours` converted to minutes) exceeding this value receive a structured `"invalid"` error with `field: "expiryMinutes"` or `field: "expiryHours"`. Default: 1440 (24 hours). Set lower (e.g. `60`) for tighter security. |
+| `SAS_SIGNING` | No | `auto` | How links (SAS) are signed: `auto` (the key when set, else a user delegation key with managed identity), `user-delegation` (never the key; needs `AZURE_USE_MANAGED_IDENTITY=true`) or `account-key` (`key` also accepted; needs the key). See [Signed links with a user delegation key](#signed-links-with-a-user-delegation-key). |
+| `USER_DELEGATION_KEY_REFRESH_SECONDS` | No | `300` | How long one user delegation key is used before the next is fetched (60 to 86400). With `SAS_MAX_EXPIRY_MINUTES` it must not pass seven days when links may be delegated. |
+| `UPLOAD_LINK_EXPIRY_MINUTES` | No | `60` | Life of the direct upload link a too-large `/upload` is given, never longer than `SAS_MAX_EXPIRY_MINUTES`. |
 | `SAS_PROTOCOL` | No | `https` | Controls the `spr` (signed protocol) in generated SAS tokens. `"https"` (default) — HTTPS-only, recommended for production. `"https,http"` — allow both; required for **Azurite** / local emulator which serves over plain HTTP. Case-insensitive; `"http,https"` is also accepted. |
 | `RATE_LIMIT_WINDOW_SECONDS` | No | `900` | Rate limit window in seconds (overrides `RATE_LIMIT_WINDOW_MINUTES` when set) |
 | `RATE_LIMIT_MCP_MAX` | No | `3000` | Max requests per window for `/mcp` (JSON-RPC) per identity |
@@ -1690,6 +1732,10 @@ This sets `TEST_INTEGRATION=1` and uses the Azurite well-known credentials from 
 docker compose -f docker-compose.azurite.yml down
 ```
 
+#### Links signed with a user delegation key (Azurite OAuth, optional)
+
+`tests/integration/delegation-integration.test.ts` runs only with `TEST_AZURITE_OAUTH_BLOB_URL` set: an Azurite blob service started in its OAuth mode (`--oauth basic`), which needs HTTPS, so a certificate the test process trusts through `NODE_EXTRA_CA_CERTS`. It fetches a user delegation key with a stand-in identity, opens a delegated link, checks that one with an altered signature is refused, and writes through a too-large upload's direct link. The commands are at the top of the test file. CI does not start this Azurite.
+
 ### Running Integration Tests — Advanced Gating
 
 Integration tests use environment-variable gates to control which test suites run. This keeps default CI fast while still allowing heavy or live-Azure tests on demand.
@@ -1768,6 +1814,7 @@ tests/
 │   └── tls-cert-helper.ts         # Self-signed certificate generator for TLS tests
 ├── config.test.ts                 # getStorageConfig singleton + env vars
 ├── identity-mode.test.ts          # Managed identity with no key: every tool, resource and upload, one credential
+├── delegation-signing.test.ts     # Every signing path by user delegation; the narrowed upload link; no fallback to the key
 ├── instrumentation.test.ts        # OTel instrumentation bootstrap tests
 ├── server-security.test.ts        # CWE-312/798 regression (banner, rate-limit, auth)
 ├── server-customer-map.test.ts    # Real server with a customer map (start-up, refusals, output)
@@ -1802,6 +1849,8 @@ tests/
 │   ├── error-telemetry.test.ts      # Answers and faults on the tool span, bounded values only
 │   ├── format.test.ts               # JSON/HTML/MD formatting
 │   ├── identity-credential.test.ts  # The one managed identity credential: which credential, made once
+│   ├── sas-signing-settings.test.ts # SAS_SIGNING, its defaults and the refused starts
+│   ├── user-delegation.test.ts      # One delegation key a refresh period, its life, failures (a fake clock)
 │   ├── log-redaction.test.ts        # Credential redaction tests
 │   ├── metrics.test.ts              # OTel counter and tool-name sanitisation tests
 │   ├── otel-logger.test.ts          # OTel logger dual-output tests
@@ -1816,6 +1865,7 @@ tests/
 └── integration/                   # Real CRUD against Azurite (gated by TEST_INTEGRATION)
     ├── blob-integration.test.ts               # Blob CRUD + head + set-tier + versioned reads
     ├── customer-map-blob-integration.test.ts  # The map from set storage: real SDK reads, signed map, kept serial
+    ├── delegation-integration.test.ts         # Azurite OAuth: a delegated link opens, a tampered one is refused (gated)
     ├── queue-integration.test.ts              # Queue CRUD + update-message + renew-lease
     ├── routes-integration.test.ts             # The /mcp and /upload routes as mounted (no map)
     ├── table-integration.test.ts              # Table CRUD smoke test

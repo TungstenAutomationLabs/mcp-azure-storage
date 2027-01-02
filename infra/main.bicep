@@ -58,6 +58,16 @@ param existingStorageAccountName string = ''
 @secure()
 param existingStorageAccountKey string = ''
 
+// -- Managed identity for storage (optional) -----------------------------------
+// When true, the server signs in to its storage account with the Container
+// App's user-assigned identity (AZURE_USE_MANAGED_IDENTITY, AZURE_CLIENT_ID)
+// and signs links with a user delegation key (SAS_SIGNING=user-delegation):
+// no account key is passed to it, as a setting or a secret. The identity
+// needs data roles on the account: granted below for an account this
+// template makes (Blob Data Contributor includes Get User Delegation Key);
+// for an existing account (BYOSA), grant them yourself before deploying.
+param useManagedIdentity bool = false
+
 // -- Storage Lifecycle Policy Mode ---------------------------------------------
 // Controls automatic blob access-tier transitions to reduce storage costs.
 // Only applies to new storage accounts (ignored when using BYOSA).
@@ -393,8 +403,10 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = if (!us
       keySource: 'Microsoft.Storage'
     }
     // -- Shared key access --
-    // Required for SAS token generation. When managed identity is fully adopted
-    // and User Delegation SAS is used exclusively, this can be set to false.
+    // Needed while the server signs with the account key. With
+    // useManagedIdentity the server uses no key (data by identity, links by
+    // user delegation key), and this can be set to false once no link signed
+    // with the key is still valid and nothing else uses the key.
     allowSharedKeyAccess: true
   }
 }
@@ -566,7 +578,35 @@ var resolvedStorageAccountKey = useExistingStorage ? existingStorageAccountKey :
 // =============================================================================
 
 // -- MCP server container (always present) -------------------------------------
-var mcpServerEnv = [
+// How the server signs in to its storage account: with useManagedIdentity,
+// the Container App's user-assigned identity and links signed with a user
+// delegation key, and no account key; otherwise the account key, as before.
+var storageAuthEnv = useManagedIdentity ? [
+  {
+    name: 'AZURE_USE_MANAGED_IDENTITY'
+    value: 'true'
+  }
+  {
+    // The user-assigned identity to sign in as (the app has no system-assigned one).
+    name: 'AZURE_CLIENT_ID'
+    value: managedIdentity.properties.clientId
+  }
+  {
+    name: 'SAS_SIGNING'
+    value: 'user-delegation'
+  }
+] : [
+  {
+    name: 'AZURE_STORAGE_ACCOUNT_KEY'
+    secretRef: 'storage-account-key'
+  }
+  {
+    name: 'AZURE_USE_MANAGED_IDENTITY'
+    value: 'false'
+  }
+]
+
+var mcpServerEnv = concat([
   {
     name: 'NODE_ENV'
     value: 'production'
@@ -576,21 +616,10 @@ var mcpServerEnv = [
     value: resolvedStorageAccountName
   }
   {
-    name: 'AZURE_STORAGE_ACCOUNT_KEY'
-    secretRef: 'storage-account-key'
-  }
-  {
     name: 'MCP_API_KEY'
     secretRef: 'mcp-api-key'
   }
-  {
-    // Set to 'true' to use DefaultAzureCredential (managed identity)
-    // instead of StorageSharedKeyCredential for data operations.
-    // When enabled, AZURE_STORAGE_ACCOUNT_KEY is still used for SAS
-    // token generation; data ops use the Container App's identity.
-    name: 'AZURE_USE_MANAGED_IDENTITY'
-    value: 'false'
-  }
+], storageAuthEnv, [
   {
     // Hard byte limit for streaming multipart uploads via /upload.
     // Default: 5 GiB (5368709120). Files beyond this are rejected
@@ -631,7 +660,7 @@ var mcpServerEnv = [
     name: 'SAS_PROTOCOL'
     value: 'https'
   }
-]
+])
 
 // -- OTel Collector as separate Container App (HTTPS internal ingress) ----------
 // The collector runs as its own Container App with internal-only ingress and
@@ -783,16 +812,18 @@ var containers = [mcpContainer]
 // -- Secrets array for MCP server Container App --------------------------------
 // The App Insights connection string is no longer needed here -- the OTel
 // Collector runs as a separate Container App with its own secrets.
-var baseSecrets = [
+var baseSecrets = concat([
   {
     name: 'mcp-api-key'
     value: mcpApiKey
   }
+], useManagedIdentity ? [] : [
   {
+    // Only without managed identity: with it, no account key is passed to the app.
     name: 'storage-account-key'
     value: resolvedStorageAccountKey
   }
-]
+])
 
 // The MCP server no longer needs the App Insights connection string as a secret.
 // The OTel Collector runs as a separate Container App with its own secrets.

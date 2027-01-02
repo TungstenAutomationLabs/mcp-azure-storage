@@ -10,8 +10,9 @@
  * buffering in memory. This keeps RSS bounded even for multi-GB uploads.
  *
  * If Content-Length exceeds MAX_UPLOAD_BYTES, the request is rejected
- * early with a 413 response that includes a pre-signed write SAS URL so
- * the caller can upload directly to Azure Storage, bypassing this server.
+ * early with a 413 response that includes a pre-signed write link for the one
+ * blob named in the query, so the caller can upload directly to Azure
+ * Storage, bypassing this server.
  *
  * Usage:
  *   curl -X POST https://<host>/upload \
@@ -33,19 +34,9 @@
 import type { Request, Response, NextFunction } from "express";
 import Busboy from "busboy";
 import { PassThrough } from "stream";
-import {
-  BlobServiceClient,
-  ContainerSASPermissions,
-  generateBlobSASQueryParameters,
-  SASProtocol,
-} from "@azure/storage-blob";
-import {
-  type StorageConfig,
-  getCredential,
-  getServiceUrl,
-  getSharedKeyCredential,
-  hasSharedKey,
-} from "./config.js";
+import { BlobServiceClient, BlobSASPermissions } from "@azure/storage-blob";
+import { type StorageConfig, getCredential, getServiceUrl } from "./config.js";
+import { signBlobLink } from "./utils/sas-signing.js";
 import { accountLogAttributes, requestAccount } from "./accounts/request-account.js";
 import { debug, error as logError } from "./utils/otel-logger.js";
 import { errorLogAttributes } from "./utils/error-log.js";
@@ -122,65 +113,76 @@ function uploadFailureAnswer(error: unknown, isTimeout: boolean): UploadFailureA
   }
 }
 
+/** A container name Azure accepts: 3 to 63 lower-case letters, digits and single hyphens, a letter or digit at each end. */
+const CONTAINER_NAME = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$/;
+
+/** The longest blob name Azure accepts. */
+const MAX_BLOB_NAME_LENGTH = 1024;
+
+/**
+ * The direct upload link for a too-large upload: for the one blob named in
+ * the query, write only, with SAS_PROTOCOL, for UPLOAD_LINK_EXPIRY_MINUTES
+ * within SAS_MAX_EXPIRY_MINUTES, signed as SAS_SIGNING says
+ * (utils/sas-signing). Null when the names are not ones Azure accepts, or
+ * the link cannot be signed (no key, or no user delegation key).
+ */
+async function directUploadLink(
+  res: Response,
+  containerName: unknown,
+  blobName: unknown,
+): Promise<{ url: string; minutes: number; expiresOn: Date } | null> {
+  if (typeof containerName !== "string" || !CONTAINER_NAME.test(containerName)) return null;
+  if (typeof blobName !== "string" || blobName.length === 0 || blobName.length > MAX_BLOB_NAME_LENGTH) return null;
+  try {
+    // The request's account: the direct upload link opens it alone.
+    const config = requestAccount(res).config;
+    const minutes = Math.min(config.uploadLinkExpiryMinutes, config.sasMaxExpiryMinutes);
+    const expiresOn = new Date(Date.now() + minutes * 60_000);
+    const { url } = await signBlobLink(config, {
+      containerName,
+      blobName,
+      permissions: BlobSASPermissions.parse("w"),
+      expiresOn,
+    });
+    return { url, minutes, expiresOn };
+  } catch (err: unknown) {
+    // No link: the 413 is answered without one, as when no key was set.
+    debug("No direct upload link for a too-large upload", errorLogAttributes(err));
+    return null;
+  }
+}
+
 /**
  * Content-Length pre-check middleware.
  *
  * If the Content-Length header indicates a file larger than the configured
  * limit, reject immediately with 413 and a helpful JSON body. For requests
  * that include a containerName and blobName in the query string, we include
- * a pre-signed write SAS URL so the caller can upload directly to Azure
- * Storage instead.
+ * a signed write link for that one blob so the caller can upload directly to
+ * Azure Storage instead.
  *
  * This fires BEFORE busboy starts consuming the request body, so the
  * connection is closed cleanly -- no partial reads, no hung streams.
  */
 export function createUploadSizeGuard(maxUploadBytes: number) {
-  return function uploadSizeGuard(req: Request, res: Response, next: NextFunction): void {
+  return async function uploadSizeGuard(req: Request, res: Response, next: NextFunction): Promise<void> {
     const contentLength = parseInt(req.headers["content-length"] || "0", 10);
 
     if (contentLength > maxUploadBytes) {
-      // Best-effort: generate a write SAS URL if we can parse enough from the request
-      // to know the container. Query params are available before body parsing.
-      let directUploadUrl: string | undefined;
-      const containerName = req.query.containerName as string | undefined;
-      const blobName = req.query.blobName as string | undefined;
-
-      if (containerName && blobName) {
-        try {
-          // The request's account: the direct upload link opens it alone.
-          const config = requestAccount(res).config;
-          if (!hasSharedKey(config)) throw new Error("no shared key");
-          const credential = getSharedKeyCredential(config);
-          const expiresOn = new Date();
-          expiresOn.setHours(expiresOn.getHours() + 1);
-
-          const sasToken = generateBlobSASQueryParameters(
-            {
-              containerName,
-              permissions: ContainerSASPermissions.parse("rwl"),
-              startsOn: new Date(),
-              expiresOn,
-              protocol: SASProtocol.HttpsAndHttp,
-            },
-            credential
-          ).toString();
-
-          directUploadUrl = `https://${config.accountName}.blob.core.windows.net/${containerName}/${blobName}?${sasToken}`;
-        } catch {
-          // Config not available or no shared key -- skip the SAS URL
-        }
-      }
+      // Query params are available before body parsing.
+      const direct = await directUploadLink(res, req.query.containerName, req.query.blobName);
 
       res.status(413).json({
         code: "too_large",
         error: "File too large",
         maxBytes: maxUploadBytes,
         suggestion: "Reduce file size or split into parts",
-        ...(directUploadUrl && {
-          directUploadUrl,
+        ...(direct && {
+          directUploadUrl: direct.url,
           directUploadMethod: "PUT",
           directUploadHeaders: { "x-ms-blob-type": "BlockBlob" },
-          expiresInHours: 1,
+          expiresInHours: direct.minutes / 60,
+          expiresOn: direct.expiresOn.toISOString(),
         }),
       });
       return;

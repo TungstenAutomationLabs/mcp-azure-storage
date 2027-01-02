@@ -263,7 +263,7 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `MCP_API_KEY` | **Yes** | `azd env set` | API key for client authentication. Generate 32 random bytes (256 bits); see the README's "Post-quantum review". |
 | `AZURE_STORAGE_ACCOUNT_NAME` | No | `azd env set` | Existing storage account name (BYOSA) |
 | `AZURE_STORAGE_ACCOUNT_KEY` | No | `azd env set` | Existing storage account key (BYOSA). Not needed with `AZURE_USE_MANAGED_IDENTITY=true`, except to sign links. |
-| `AZURE_USE_MANAGED_IDENTITY` | No | Container settings | `true`: every storage client signs in with the server's managed identity and no account key is needed to serve a request (v1.8.0). The identity needs a data role on the account for each service used; see the README's "Signing in with a managed identity". |
+| `AZURE_USE_MANAGED_IDENTITY` | No | Container settings | `true`: every storage client signs in with the server's managed identity and no account key is needed to serve a request (v1.8.0), nor to sign links (v1.9.0). The identity needs a data role on the account for each service used; see the README's "Signing in with a managed identity". |
 | `CORS_ENABLED` | No | `azd env set` | Enable CORS (`true`/`false`, default: `true`) |
 | `TLS_CERT_FILE` | No | `azd env set` | Path to PEM TLS certificate. Enables HTTPS when set with `TLS_KEY_FILE`. |
 | `TLS_KEY_FILE` | No | `azd env set` | Path to PEM TLS private key. Must be set with `TLS_CERT_FILE`. |
@@ -288,6 +288,10 @@ Each environment's `.azure/<env-name>/.env` file can contain:
 | `CUSTOMER_STORAGE_ACCOUNT_KEY_SECRET` | No | Container settings | The secret in each customer's vault holding its account key (default `storage-account-key`). |
 | `CUSTOMER_API_KEY_MIN_LENGTH` | No | Container settings | The shortest key a customer may present (default `32`). Checks length only: issue keys of 32 random bytes. |
 | `AZURE_CLIENT_ID` | No | Container settings | Client id of the server's user-assigned managed identity, for its storage account (with `AZURE_USE_MANAGED_IDENTITY=true`) and for reading customers' vaults. Unset: the system-assigned identity. |
+| `SAS_SIGNING` | No | Container settings | How links are signed: `auto` (default: the key when set, else a user delegation key), `user-delegation` (never the key; needs managed identity) or `account-key` (v1.9.0). |
+| `USER_DELEGATION_KEY_REFRESH_SECONDS` | No | Container settings | How long one user delegation key is used (default `300`; with `SAS_MAX_EXPIRY_MINUTES`, at most seven days). |
+| `UPLOAD_LINK_EXPIRY_MINUTES` | No | Container settings | Life of a too-large upload's direct link (default `60`, within `SAS_MAX_EXPIRY_MINUTES`). |
+| `AZURE_USE_MANAGED_IDENTITY` (azd) | No | `azd env set` | Passed to the template's `useManagedIdentity`: `true` deploys the server with its identity, `SAS_SIGNING=user-delegation` and no account key. |
 | `AZURE_CONTAINER_REGISTRY_ENDPOINT` | — | Bicep output | Auto-populated after `azd provision` |
 | `mcpEndpoint` | — | Bicep output | Auto-populated after `azd provision` |
 | `storageAccountName` | — | Bicep output | Auto-populated after `azd provision` |
